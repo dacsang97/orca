@@ -3,6 +3,22 @@ import { lazyZodSchema } from '../../schema/lazy-zod-schema'
 import type { MobilePairingConnectionMode } from './mobile-pairing-connection-mode'
 
 export const PAIRING_CREATE_OFFER_METHOD = 'pairing.createOffer'
+export const PAIRING_LIST_DEVICES_METHOD = 'pairing.listDevices'
+
+export const PairingListDevicesParamsSchema = lazyZodSchema(() => z.object({}).strict())
+
+export type SanitizedPairedDevice = {
+  id: string
+  name: string
+  scope: 'mobile' | 'runtime'
+  reach: 'this-computer' | 'network'
+  pairedAt: number
+  lastSeenAt: number
+}
+
+export type PairingListDevicesResult = {
+  devices: SanitizedPairedDevice[]
+}
 
 export const PairingCreateOfferParamsSchema = lazyZodSchema(() =>
   z
@@ -10,6 +26,7 @@ export const PairingCreateOfferParamsSchema = lazyZodSchema(() =>
       scope: z.enum(['mobile', 'runtime']),
       address: z.string().min(1).max(512).optional(),
       relay: z.boolean().optional(),
+      reach: z.enum(['this-computer', 'network']).optional(),
       grantDesktopControl: z.boolean().optional(),
       rotate: z.boolean().optional(),
       /** The terminal `orca pair` ran in; one a paired client opened tags the offer with that client. */
@@ -18,6 +35,9 @@ export const PairingCreateOfferParamsSchema = lazyZodSchema(() =>
     .strict()
     .refine((params) => params.scope === 'mobile' || params.relay !== true, {
       message: 'relay applies only to mobile pairing'
+    })
+    .refine((params) => params.scope === 'runtime' || params.reach === undefined, {
+      message: 'reach applies only to runtime pairing'
     })
     .refine((params) => params.scope === 'runtime' || params.grantDesktopControl !== true, {
       message: 'desktop control can be granted only to a runtime client'

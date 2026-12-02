@@ -224,6 +224,7 @@ export async function createOwnerPairingOffer(
     server,
     {
       address: params.address,
+      reach: params.reach,
       rotate: params.rotate,
       grants: params.grantDesktopControl ? ['desktop-control'] : [],
       createdByDeviceId
