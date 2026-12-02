@@ -28,6 +28,8 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
+import { buildOrcaSidecar } from '../../native-build/build-orca-sidecar.mjs'
+import { buildOrcaTerminalHost } from '../../native-build/build-orca-terminal-host.mjs'
 import { smokeProfileStateWorkers } from './profile-state-worker-smoke.mjs'
 import { smokeForeignSqliteReaderWorker } from './foreign-sqlite-reader-worker-smoke.mjs'
 import { smokeSessionScannerService } from './session-scanner-service-smoke.mjs'
@@ -235,6 +237,22 @@ for (const artifact of ORCAD_COMPUTER_USE_RUNTIME_ARTIFACTS) {
   mkdirSync(dirname(join(OUT_DIR, artifact)), { recursive: true })
   copyFileSync(join(ROOT, 'native', ...artifact.split('/')), join(OUT_DIR, ...artifact.split('/')))
 }
+const rustHelperFilenames = []
+if (process.env.ORCAD_BUNDLE_RUST_HELPERS === '1') {
+  const target = `${process.platform}-${process.arch}`
+  if (BUILD_TARGET !== target || !['darwin-arm64', 'win32-x64'].includes(target)) {
+    throw new Error(
+      `Rust helpers require a native macOS ARM64 or Windows x64 build, got ${target} for ${BUILD_TARGET}`
+    )
+  }
+  const watcher = targetIsWindows ? 'bin/orca-sidecar.exe' : 'bin/orca-sidecar'
+  rustHelperFilenames.push(watcher)
+  buildOrcaSidecar(join(OUT_DIR, watcher))
+  if (!targetIsWindows) {
+    rustHelperFilenames.push('bin/orca-terminal-host')
+    buildOrcaTerminalHost(join(OUT_DIR, 'bin/orca-terminal-host'))
+  }
+}
 stageOrcadMobileWebBundle(OUT_DIR)
 
 // Build children individually to land flat beside orcad.js; multi-entry outdir mirrors source directories and breaks runtime resolution.
@@ -427,6 +445,7 @@ for (const { label, smoke } of workerSmokes) {
 if (process.exitCode !== 1) {
   const fullVersion = computeOrcadFullVersion(OUT_DIR, {
     target: BUILD_TARGET,
+    rustHelperFilenames,
     agentBrowserFilename: AGENT_BROWSER_NAME
   })
   writeFileSync(join(OUT_DIR, ORCAD_VERSION_FILENAME), fullVersion)

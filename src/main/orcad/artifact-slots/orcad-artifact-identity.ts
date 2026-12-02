@@ -68,6 +68,13 @@ export async function listOrcadArtifactFilenames(directory: string): Promise<str
   const filenames = orcadArtifactFilenames(target, mobileWebAssets).filter(
     (filename) => hasMobileWeb || filename !== ORCAD_MOBILE_WEB_MANIFEST
   )
+  const watcher = platform === 'win32' ? 'bin/orca-sidecar.exe' : 'bin/orca-sidecar'
+  if (await pathExists(watcher)) {
+    filenames.push(watcher)
+  }
+  if (platform === 'darwin' && (await pathExists('bin/orca-terminal-host'))) {
+    filenames.push('bin/orca-terminal-host')
+  }
   if (existsSync(join(directory, browser))) {
     filenames.push(browser)
   }

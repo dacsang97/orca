@@ -9,7 +9,10 @@ import {
 import { readOrcadMobileWebAssetFilenames } from './orcad-mobile-web-bundle.mjs'
 
 /** The runtime enters through `.runtime-node`'s executableSha256 string, never its bytes (design D2). */
-export function computeOrcadFullVersion(artifactDir, { target, agentBrowserFilename }) {
+export function computeOrcadFullVersion(
+  artifactDir,
+  { target, agentBrowserFilename, rustHelperFilenames = [] }
+) {
   const hash = createHash('sha256')
   const skipMobileWeb = process.env.ORCAD_SKIP_MOBILE_WEB === '1'
   for (const filename of orcadArtifactFilenames(
@@ -27,6 +30,9 @@ export function computeOrcadFullVersion(artifactDir, { target, agentBrowserFilen
       )
     }
     hash.update(readFileSync(artifactPath))
+  }
+  for (const filename of rustHelperFilenames) {
+    hash.update(readFileSync(join(artifactDir, filename)))
   }
   if (agentBrowserFilename && existsSync(join(artifactDir, agentBrowserFilename))) {
     hash.update(readFileSync(join(artifactDir, agentBrowserFilename)))
