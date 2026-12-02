@@ -153,6 +153,17 @@ function readTerminal(screen) {
   return terminal.tail.map((line) => line.trim())
 }
 
+function newTerminal(shell) {
+  const terminal = call('terminal', 'create', '--worktree', `path:${workspace}`, '--shell', shell)
+  assert.ok(terminal.terminal.handle, 'terminal create returned no handle')
+  return terminal.terminal.handle
+}
+
+function closeTerminal() {
+  call('terminal', 'close', '--terminal', activeHandle)
+  activeHandle = undefined
+}
+
 function writeIdentity(path) {
   send(
     `Set-Content -LiteralPath '${path.replaceAll("'", "''")}' -Value ('{0}:{1}' -f $PID,(Get-Process -Id $PID).StartTime.ToFileTimeUtc())`
@@ -169,37 +180,59 @@ function writeIdentity(path) {
 try {
   const daemon = await boot()
   call('repo', 'add', '--kind', 'folder', '--path', workspace)
-  activeHandle = call(
-    'terminal',
-    'create',
-    '--worktree',
-    `path:${workspace}`,
-    '--shell',
-    'powershell.exe'
-  ).terminal.handle
-  assert.ok(activeHandle, 'terminal create returned no handle')
+  activeHandle = newTerminal('cmd.exe')
+  send('echo GORCA_CMD_OK')
+  await waitFor('cmd input/output', () => readTerminal(false).includes('GORCA_CMD_OK'))
+  closeTerminal()
+  console.log(`${backend}: cmd input/output passed`)
+
+  activeHandle = newTerminal('powershell.exe')
+  await waitFor('PowerShell prompt', () =>
+    readTerminal(false).some((line) => /^PS .+>$/.test(line))
+  )
+  send("Write-Output ('GORCA_' + 'INITIAL')")
+  await waitFor('PowerShell input/output', () => readTerminal(false).includes('GORCA_INITIAL'))
   const identity = await writeIdentity(join(workspace, 'before.txt'))
-  send("Write-Output ('GORCA_' + 'HISTORY')")
-  await waitFor('initial history', () => readTerminal(false).includes('GORCA_HISTORY'))
   send("Clear-Host; Write-Output ('GORCA_' + 'SCREEN')")
   await waitFor('PowerShell clear/redraw', () => {
     const lines = readTerminal(true)
-    return lines.includes('GORCA_SCREEN') && !lines.includes('GORCA_HISTORY')
+    return lines.includes('GORCA_SCREEN') && !lines.includes('GORCA_INITIAL')
   })
   console.log(`${backend}: PowerShell input, clear/redraw and screen read passed`)
+  // Clear-Host can remove prior scrollback even in the reference. Seed a new
+  // marker after the clear, then push it above the viewport without another clear.
+  send(
+    "Write-Output ('GORCA_' + 'HISTORY'); 1..40 | ForEach-Object { Write-Output $_ }; Write-Output ('GORCA_' + 'FINAL')"
+  )
+  await waitFor('scrollback setup', () => readTerminal(false).includes('GORCA_HISTORY'))
+  await waitFor('screen setup', () => {
+    const lines = readTerminal(true)
+    return lines.includes('GORCA_FINAL') && !lines.includes('GORCA_HISTORY')
+  })
 
   await stop()
   assert.equal(await boot(), daemon, 'orcad restart replaced the PTY owner')
-  await waitFor('screen after restart', () => readTerminal(true).includes('GORCA_SCREEN'))
-  await waitFor('history after restart', () => readTerminal(false).includes('GORCA_HISTORY'))
+  await waitFor('screen after restart', () => readTerminal(true).includes('GORCA_FINAL'))
   assert.equal(
     await writeIdentity(join(workspace, 'after.txt')),
     identity,
     'reattach replaced the shell'
   )
-  console.log(`${backend}: reattached the same PowerShell process; screen and history preserved`)
-  call('terminal', 'close', '--terminal', activeHandle)
-  activeHandle = undefined
+  console.log(`${backend}: reattached the same PowerShell process; screen preserved`)
+  await waitFor('history after restart', () => readTerminal(false).includes('GORCA_HISTORY'))
+  console.log(`${backend}: scrollback preserved`)
+  closeTerminal()
+} catch (error) {
+  if (activeHandle) {
+    try {
+      console.error(
+        `${backend}: terminal tail on failure: ${JSON.stringify(readTerminal(false).slice(-16))}`
+      )
+    } catch (diagnosticError) {
+      console.error(diagnosticError)
+    }
+  }
+  throw error
 } finally {
   try {
     if (activeHandle && server?.exitCode === null && server?.signalCode === null) {
