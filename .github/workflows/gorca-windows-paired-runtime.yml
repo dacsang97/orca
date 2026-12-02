@@ -1,0 +1,43 @@
+name: Gorca Windows paired runtime
+
+on:
+  push:
+    branches: [test/gorca-windows-paired-runtime]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired-runtime:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          native-runtime: none
+      - name: Verify and unpack the pinned Windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'gorca-paired-reference'
+          $asset = 'orcad-windows-amd64.zip'
+          gh release download orcad-v1.4.214-gorca.2 -R dacsang97/orca -p $asset -D $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = Join-Path $stage $asset
+          $sha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($sha -cne '8ae643c428de174727f05a2c39289f773dc0a0dd435cd725804e1982bdb0ea42') { throw 'Reference archive SHA-256 mismatch' }
+          Expand-Archive $archive -DestinationPath $stage
+          "GORCA_ORCAD_TEST_ROOT=$stage" >> $env:GITHUB_ENV
+      - name: Exercise paired desktop and mobile transport
+        shell: pwsh
+        run: |
+          pnpm exec esbuild config/scripts/diagnostics/windows-pty/gorca-paired-runtime.mjs --bundle --packages=external --platform=node --format=esm --outfile=out/gorca-paired-runtime.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node out/gorca-paired-runtime.mjs
