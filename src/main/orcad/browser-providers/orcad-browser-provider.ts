@@ -203,6 +203,13 @@ export async function resolveOrcadBrowserProvider(
   if (options.signal?.aborted) {
     return null
   }
+  if (
+    environment.ORCA_DISABLE_BROWSER_PROVIDER === '1' ||
+    environment.ORCA_DISABLE_BROWSER_PROVIDER === 'true'
+  ) {
+    setRuntimeBrowserUnavailableCause({ reason: 'unconfigured' })
+    return null
+  }
   await mkdir(options.userDataPath, { recursive: true, mode: 0o700 })
 
   const declined = (cause: RuntimeBrowserUnavailableCause): null => {

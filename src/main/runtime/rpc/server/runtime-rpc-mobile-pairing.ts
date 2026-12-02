@@ -33,7 +33,17 @@ export class RuntimeRpcMobilePairing extends RuntimeRpcPairing {
           this.deviceRegistry?.setOriginClientInstance(offer.deviceId, createdByClientInstanceId)
         }
         return offer
-      }
+      },
+      listDevices: () => ({
+        devices: (this.deviceRegistry?.listDevices({ fresh: true }) ?? []).map((device) => ({
+          id: device.deviceId,
+          name: device.name,
+          scope: device.scope,
+          reach: device.pairingReach ?? 'network',
+          pairedAt: device.pairedAt,
+          lastSeenAt: device.lastSeenAt
+        }))
+      })
     }
   }
 

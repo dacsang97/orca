@@ -1,0 +1,235 @@
+name: Gorca orcad Release
+
+on:
+  push:
+    tags:
+      - 'orcad-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (e.g. orcad-v1.4.214-gorca.1). Blank auto-generates from package.json + short SHA.'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish artifacts to a GitHub Release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gorca-orcad-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build orcad (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-14
+            archive_ext: tar.gz
+          - platform: windows-amd64
+            runner: windows-latest
+            archive_ext: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install Node & workspace dependencies
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          native-runtime: none
+
+      - name: Enforce zero-Electron orcad ratchet
+        shell: bash
+        run: node config/scripts/static-analysis/process-boundaries/check-runtime-electron-ratchet.mjs
+
+      - name: Build mobile web bundle
+        uses: ./.github/actions/build-mobile-web-bundle
+
+      - name: Build standalone zero-Electron orcad + pinned Node runtime
+        shell: bash
+        run: pnpm run build:orcad
+
+      - name: Smoke-test packaged orcad with pinned Node
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'EOF'
+          const { spawn } = require('node:child_process')
+          const { mkdtempSync, readdirSync, rmSync, existsSync } = require('node:fs')
+          const { tmpdir } = require('node:os')
+          const { join, resolve } = require('node:path')
+
+          const orcadJs = resolve('out/orcad/orcad.js')
+          if (!existsSync(orcadJs)) throw new Error('missing out/orcad/orcad.js')
+
+          const runtimesDir = resolve('out/runtimes')
+          const nodeDir = readdirSync(runtimesDir).find((d) => d.startsWith('node-'))
+          if (!nodeDir) throw new Error('missing out/runtimes/node-*')
+          const nodeBin = process.platform === 'win32'
+            ? join(runtimesDir, nodeDir, 'node.exe')
+            : join(runtimesDir, nodeDir, 'bin', 'node')
+          if (!existsSync(nodeBin)) throw new Error(`missing pinned node binary: ${nodeBin}`)
+
+          const dataDir = mkdtempSync(join(tmpdir(), 'orcad-smoke-'))
+          const child = spawn(nodeBin, [orcadJs, '--json', '--no-pairing', '--bind', '127.0.0.1', '--refuse-public'], {
+            env: {
+              ...process.env,
+              ORCA_USER_DATA: dataDir,
+              ORCA_USER_DATA_PATH: dataDir,
+              ORCA_DISABLE_BROWSER_PROVIDER: '1'
+            },
+            stdio: ['ignore', 'pipe', 'pipe']
+          })
+
+          let ready = false
+          let stderr = ''
+          child.stderr.on('data', (d) => { stderr += d.toString() })
+          child.stdout.on('data', (d) => {
+            for (const line of d.toString().split(/\r?\n/)) {
+              if (!line.trim().startsWith('{')) continue
+              try {
+                const msg = JSON.parse(line)
+                if (msg.type === 'orca_server_ready') {
+                  ready = true
+                  console.log('orcad smoke OK:', msg.runtimeId, msg.boundEndpoint)
+                  child.kill('SIGTERM')
+                }
+              } catch {}
+            }
+          })
+
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            console.error('orcad smoke timed out. stderr:\n' + stderr)
+            process.exit(1)
+          }, 20000)
+
+          child.on('exit', () => {
+            clearTimeout(timer)
+            try { rmSync(dataDir, { recursive: true, force: true }) } catch {}
+            if (!ready) {
+              console.error('orcad exited before ready. stderr:\n' + stderr)
+              process.exit(1)
+            }
+          })
+          EOF
+
+      - name: Stage & pack release archive (macOS)
+        if: matrix.platform == 'darwin-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-orcad
+          tar -C out -czf "dist-orcad/orcad-${{ matrix.platform }}.tar.gz" orcad runtimes
+          (cd dist-orcad && shasum -a 256 "orcad-${{ matrix.platform }}.tar.gz" > "orcad-${{ matrix.platform }}.tar.gz.sha256")
+          cat "dist-orcad/orcad-${{ matrix.platform }}.tar.gz.sha256"
+
+      - name: Stage & pack release archive (Windows)
+        if: matrix.platform == 'windows-amd64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist-orcad | Out-Null
+          $archive = Join-Path (Resolve-Path dist-orcad) "orcad-${{ matrix.platform }}.zip"
+          tar.exe -a -cf $archive -C out orcad runtimes
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          "$hash  orcad-${{ matrix.platform }}.zip" | Set-Content -Encoding ascii "$archive.sha256"
+          Get-Content "$archive.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orcad-${{ matrix.platform }}
+          path: dist-orcad/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: orcad-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          sha256sum -c SHA256SUMS.txt
+          echo "### Release checksums" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            PKG_VER="$(node -p "require('./package.json').version")"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            TAG="orcad-v${PKG_VER}-gorca-${SHORT_SHA}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+          else
+            gh release create "${TAG}" release-assets/* \
+              --title "Gorca orcad ${TAG}" \
+              --notes-file <(
+                printf "## Standalone zero-Electron \`orcad\` for Gorca\n\n"
+                printf "- Built from commit \`%s\`\n" "${GITHUB_SHA}"
+                printf "- Verified zero Electron imports (\`check-runtime-electron-ratchet.mjs\`)\n"
+                printf "- Includes pinned Node runtime + prebuilt \`node-pty\`\n\n"
+                printf "### SHA-256 Checksums\n\`\`\`\n"
+                cat release-assets/SHA256SUMS.txt
+                printf "\`\`\`\n"
+              )
+          fi

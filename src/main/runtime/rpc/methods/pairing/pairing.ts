@@ -35,7 +35,9 @@ import {
 } from '../../../../../shared/remote-runtime/pairing/pairing-direct-endpoints-contract'
 import {
   PAIRING_CREATE_OFFER_METHOD,
-  PairingCreateOfferParamsSchema
+  PAIRING_LIST_DEVICES_METHOD,
+  PairingCreateOfferParamsSchema,
+  PairingListDevicesParamsSchema
 } from '../../../../../shared/remote-runtime/pairing/pairing-create-offer-contract'
 
 export const PAIRING_METHODS = [
@@ -54,6 +56,17 @@ export const PAIRING_METHODS = [
         pairedCreatorOfTerminal(callerTerminalHandle),
         pairedCreatorInstanceOfTerminal(callerTerminalHandle)
       )
+    }
+  }),
+  defineMethod({
+    name: PAIRING_LIST_DEVICES_METHOD,
+    permission: 'pairing-admin',
+    params: PairingListDevicesParamsSchema,
+    handler: (_params, ctx) => {
+      if (!ctx.pairingOffers?.listDevices) {
+        throw new Error('pairing_context_unavailable')
+      }
+      return ctx.pairingOffers.listDevices()
     }
   }),
   defineMethod({

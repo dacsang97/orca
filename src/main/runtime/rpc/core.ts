@@ -43,7 +43,8 @@ import type {
 } from '../../../shared/remote-runtime/pairing/device-key-registration-contract'
 import type {
   PairingCreateOfferParams,
-  PairingCreateOfferResult
+  PairingCreateOfferResult,
+  PairingListDevicesResult
 } from '../../../shared/remote-runtime/pairing/pairing-create-offer-contract'
 import type {
   ExchangePairingTicketParams,
@@ -78,6 +79,7 @@ export type PairingOffersRpcContext = {
     /** The desktop installation whose terminal asked: the phone that pairs is named by it. */
     createdByClientInstanceId?: string
   ): Promise<PairingCreateOfferResult>
+  listDevices?(): PairingListDevicesResult
 }
 
 export type RpcEnvelopeMeta = {
