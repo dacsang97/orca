@@ -59,9 +59,14 @@ export async function listOrcadArtifactFilenames(directory: string): Promise<str
     target.split('-')[1] ?? '',
     target.endsWith('-musl') ? 'musl' : 'glibc'
   )
-  const filenames = orcadArtifactFilenames(
-    target,
-    orcadMobileWebAssetFilenames(await readFile(join(directory, ORCAD_MOBILE_WEB_MANIFEST), 'utf8'))
+  const hasMobileWeb = existsSync(join(directory, ORCAD_MOBILE_WEB_MANIFEST))
+  const mobileWebAssets = hasMobileWeb
+    ? orcadMobileWebAssetFilenames(
+        await readFile(join(directory, ORCAD_MOBILE_WEB_MANIFEST), 'utf8')
+      )
+    : []
+  const filenames = orcadArtifactFilenames(target, mobileWebAssets).filter(
+    (filename) => hasMobileWeb || filename !== ORCAD_MOBILE_WEB_MANIFEST
   )
   if (existsSync(join(directory, browser))) {
     filenames.push(browser)

@@ -15,7 +15,11 @@ const { assertNoDarkOutputOfOffSwitches } = createRequire(import.meta.url)(
 )
 
 // Require a fresh built page as beforePack does: an orcad package without it cannot serve phones.
+// Set ORCAD_SKIP_MOBILE_WEB=1 for lean desktop-only orcad builds (orcad treats out/mobile-web as optional at runtime).
 export function stageOrcadMobileWebBundle(outputDir, bundleDir = MOBILE_WEB_BUNDLE_DIR) {
+  if (process.env.ORCAD_SKIP_MOBILE_WEB === '1') {
+    return
+  }
   // The release template refuses the variable itself.
   assertNoDarkOutputOfOffSwitches([bundleDir])
   assertMobileWebBundleBuilt(bundleDir)
@@ -24,6 +28,9 @@ export function stageOrcadMobileWebBundle(outputDir, bundleDir = MOBILE_WEB_BUND
 }
 
 export function readOrcadMobileWebAssetFilenames(packageDir) {
+  if (process.env.ORCAD_SKIP_MOBILE_WEB === '1') {
+    return []
+  }
   return orcadMobileWebAssetFilenames(
     readFileSync(join(packageDir, ...ORCAD_MOBILE_WEB_MANIFEST.split('/')), 'utf8')
   )

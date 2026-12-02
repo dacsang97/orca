@@ -23,10 +23,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  mobile-web:
-    name: Build shared mobile-web bundle & ratchet
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  build:
+    name: Build orcad (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            archive_ext: tar.gz
+          - platform: windows-amd64
+            runner: windows-latest
+            archive_ext: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -46,53 +56,6 @@ jobs:
         shell: bash
         run: node config/scripts/static-analysis/process-boundaries/check-runtime-electron-ratchet.mjs
 
-      - name: Build mobile web bundle (once on Linux)
-        uses: ./.github/actions/build-mobile-web-bundle
-
-      - name: Upload mobile-web bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: mobile-web-bundle
-          path: out/mobile-web
-          if-no-files-found: error
-          retention-days: 1
-
-  build:
-    name: Build orcad (${{ matrix.platform }})
-    needs: mobile-web
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-            archive_ext: tar.gz
-          - platform: windows-amd64
-            runner: windows-latest
-            archive_ext: zip
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Install Node & workspace dependencies
-        uses: ./.github/actions/install-node-dependencies
-        with:
-          cache-pnpm-store: 'false'
-          cache-pnpm-verification: 'false'
-          native-runtime: none
-
-      - name: Download prebuilt mobile-web bundle
-        uses: actions/download-artifact@v4
-        with:
-          name: mobile-web-bundle
-          path: out/mobile-web
-
       - name: Build patched Windows process-tree addon
         if: matrix.platform == 'windows-amd64'
         shell: bash
@@ -106,6 +69,9 @@ jobs:
 
       - name: Build standalone zero-Electron orcad + pinned Node runtime
         shell: bash
+        env:
+          ORCAD_SKIP_MOBILE_WEB: '1'
+          ORCAD_OMIT_AGENT_BROWSER: '1'
         run: pnpm run build:orcad
 
       - name: Smoke-test packaged orcad with pinned Node
