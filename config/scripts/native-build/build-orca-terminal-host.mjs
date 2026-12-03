@@ -39,11 +39,15 @@ const FINGERPRINT_FILES = [
   'native/orca-terminal-host/src/endpoint.rs',
   'native/orca-terminal-host/src/framing.rs',
   'native/orca-terminal-host/src/handover.rs',
+  'native/orca-terminal-host/src/macos_login_watch.rs',
   'native/orca-terminal-host/src/main.rs',
   'native/orca-terminal-host/src/process_inspect.rs',
   'native/orca-terminal-host/src/protocol.rs',
   'native/orca-terminal-host/src/server.rs',
   'native/orca-terminal-host/src/session.rs',
+  'native/orca-terminal-host/src/spawn_admission.rs',
+  'native/orca-terminal-host/src/win_conpty.rs',
+  'native/orca-terminal-host/src/windows_pwsh.rs',
   'config/scripts/native-build/build-orca-terminal-host.mjs'
 ]
 

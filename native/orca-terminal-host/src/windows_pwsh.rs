@@ -15,11 +15,13 @@ pub fn is_powershell_family(shell: &str) -> bool {
     POWERSHELL_FAMILY.contains(&shell_base_name(shell).as_str())
 }
 
+#[cfg_attr(unix, allow(dead_code))]
 const INBOX_POWERSHELL: &str = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
 /// Inbox Windows PowerShell by absolute path, retried when a PowerShell-family spawn fails, so a
 /// missing or blocked pwsh (or a custom powershell.exe) still opens a tab. A bare name could pick
 /// the same custom powershell.exe from PATH again.
+#[cfg_attr(unix, allow(dead_code))]
 pub fn powershell_spawn_fallback(shell: &str, system_root: Option<&str>) -> Option<String> {
     let inbox = join(system_root.unwrap_or("C:\\Windows"), INBOX_POWERSHELL);
     let normalized = shell.replace('/', "\\");

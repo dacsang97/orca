@@ -9,7 +9,8 @@ use crate::process_inspect;
 use crate::protocol::{
     AgentSessionEnsureRequest, CreateOrAttachPayload, DaemonEndpointIdentity, HelloMessage,
     HelloResponse, RpcEnvelope, RpcResponseErr, RpcResponseOk, BINARY_STREAM_FRAMING,
-    MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, NOTIFY_PREFIX, PROTOCOL_VERSION,
+    MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS, MIN_COMPAT_PROTOCOL_VERSION, NOTIFY_PREFIX,
+    PROTOCOL_VERSION,
 };
 use crate::session::{ExitCallback, PtySession, StreamEvent, StreamSink};
 use crate::spawn_admission::{resolve_max_host_terminals, SpawnAdmissionController};
@@ -467,14 +468,14 @@ fn handle_connection(stream: DaemonStream, state: Arc<DaemonState>) {
         }
     };
 
-    if hello.version != PROTOCOL_VERSION {
+    if !(MIN_COMPAT_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&hello.version) {
         let _ = write_ndjson_line(
             &mut writer,
             &HelloResponse {
                 msg_type: "hello",
                 ok: false,
                 error: Some(format!(
-                    "Protocol version mismatch: expected {PROTOCOL_VERSION}, got {}",
+                    "Protocol version mismatch: expected {MIN_COMPAT_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, got {}",
                     hello.version
                 )),
                 retryable: None,
@@ -1245,7 +1246,10 @@ fn dispatch_rpc(
             let Some(data) = payload["data"].as_str() else {
                 return (Err("missing write data".into()), false);
             };
-            (session.write_raw(data.as_bytes()).map(|()| json!({})), false)
+            (
+                session.write_client_input(data.as_bytes()).map(|()| json!({})),
+                false,
+            )
         }
         "resize" => {
             let Ok(session) = get_session(state, payload) else {

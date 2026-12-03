@@ -2,12 +2,16 @@ use crate::emulator::HeadlessEmulator;
 #[cfg(unix)]
 use crate::handover::{AdoptedChildKiller, HandoverSessionMeta};
 use crate::process_inspect;
-use crate::windows_pwsh::{self, is_powershell_family, shell_base_name};
+#[cfg(windows)]
+use crate::windows_pwsh;
+use crate::windows_pwsh::{is_powershell_family, shell_base_name};
 use crate::protocol::{
     CreateOrAttachPayload, PendingOutputRecord, SessionInfo, TakePendingOutputResult,
     TerminalSnapshot, TerminalVisibleProjectionSnapshot, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS,
 };
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty};
+use portable_pty::{ChildKiller, PtySize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -129,14 +133,18 @@ impl SessionOutputState {
 }
 
 enum PtyMasterHandle {
+    #[cfg(unix)]
     Portable(Box<dyn MasterPty + Send>),
     #[cfg(unix)]
     Adopted(std::os::fd::OwnedFd),
+    #[cfg(windows)]
+    WinConPty(crate::win_conpty::WinConPtyMaster),
 }
 
 impl PtyMasterHandle {
     fn resize(&self, size: PtySize) -> Result<(), String> {
         match self {
+            #[cfg(unix)]
             Self::Portable(m) => m
                 .resize(size)
                 .map_err(|err| format!("PTY resize failed: {err}")),
@@ -156,6 +164,15 @@ impl PtyMasterHandle {
                 }
                 Ok(())
             }
+            #[cfg(windows)]
+            Self::WinConPty(m) => m.resize(size.cols, size.rows),
+        }
+    }
+
+    #[cfg(windows)]
+    fn clear(&self) {
+        match self {
+            Self::WinConPty(m) => m.clear(),
         }
     }
 
@@ -272,10 +289,10 @@ pub struct PtySession {
     pub session_id: String,
     pub incarnation_id: String,
     pub pid: Option<u32>,
-    #[cfg(unix)]
     pid_start_identity: Option<u64>,
     pub created_at: u64,
     pub launch_agent: Option<String>,
+    pub terminal_handle: Option<String>,
     pub pane_key: Option<String>,
     pub wsl_distro: Option<String>,
     pub history_seeded: bool,
@@ -303,25 +320,35 @@ impl PtySession {
     ) -> Result<Arc<Self>, String> {
         let cols = req.cols.clamp(1, MAX_TERMINAL_COLS);
         let rows = req.rows.clamp(1, MAX_TERMINAL_ROWS);
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|err| format!("openpty failed: {err}"))?;
-
         let wsl_distro = resolve_wsl_distro(req);
         let (shell, shell_args, shell_fell_back) = resolve_shell(req, wsl_distro.as_deref());
-        let pane_key = req
-            .env
-            .as_ref()
-            .and_then(|env| env.get("ORCA_PANE_KEY").cloned());
-        let build_command = |program: &str, args: &[String]| {
-            let mut cmd = CommandBuilder::new(program);
-            for arg in args {
+        let mut terminal_handle = None;
+        let mut pane_key = None;
+        if let Some(ref extra_env) = req.env {
+            for (k, v) in extra_env {
+                if k == "ORCA_TERMINAL_HANDLE" && !v.is_empty() {
+                    terminal_handle = Some(v.clone());
+                }
+                if k == "ORCA_PANE_KEY" {
+                    pane_key = Some(v.clone());
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let (mut child, pid, killer, mut reader, writer, master_handle) = {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|err| format!("openpty failed: {err}"))?;
+
+            let mut cmd = CommandBuilder::new(&shell);
+            for arg in &shell_args {
                 cmd.arg(arg);
             }
             if wsl_distro.is_none() {
@@ -344,47 +371,26 @@ impl PtySession {
                 }
             }
             if shell_fell_back {
-                cmd.env("SHELL", program);
+                cmd.env("SHELL", &shell);
             }
-            cmd
-        };
-        let mut child = match pair.slave.spawn_command(build_command(&shell, &shell_args)) {
-            Ok(child) => child,
-            Err(err) => match windows_pwsh::powershell_spawn_fallback(
-                &shell,
-                std::env::var("SystemRoot").ok().as_deref(),
-            )
-            .filter(|_| cfg!(windows))
-            {
-                // Node's chain also retries inbox PowerShell, so a missing pwsh never leaves a dead tab.
-                Some(fallback) => {
-                    pair.slave
-                        .spawn_command(build_command(
-                            &fallback,
-                            &powershell_fallback_args(req.command.as_deref()),
-                        ))
-                        .map_err(|retry| {
-                            format!("spawn PTY command failed: {err}; {fallback} fallback: {retry}")
-                        })?
+
+            let mut child = pair
+                .slave
+                .spawn_command(cmd)
+                .map_err(|err| format!("spawn PTY command failed: {err}"))?;
+            let pid = child.process_id();
+            let killer = child.clone_killer();
+            let reader = match pair.master.try_clone_reader() {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("clone PTY reader failed: {err}"));
                 }
-                None => return Err(format!("spawn PTY command failed: {err}")),
-            },
-        };
-        let pid = child.process_id();
-        let killer = child.clone_killer();
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("clone PTY reader failed: {err}"));
-            }
-        };
-        // On Unix, dup the master FD into a plain File instead of portable-pty's take_writer(),
-        // because portable-pty's UnixMasterWriter::drop writes "\n<VEOF>" (Ctrl-D) into the PTY,
-        // which would terminate a live shell during SCM_RIGHTS handover.
-        #[cfg(unix)]
-        let writer: Box<dyn Write + Send> = {
+            };
+            // On Unix, dup the master FD into a plain File instead of portable-pty's take_writer(),
+            // because portable-pty's UnixMasterWriter::drop writes "\n<VEOF>" (Ctrl-D) into the PTY,
+            // which would terminate a live shell during SCM_RIGHTS handover.
             let dup_fd = pair
                 .master
                 .as_raw_fd()
@@ -401,7 +407,7 @@ impl PtySession {
                         Ok(fd)
                     }
                 });
-            match dup_fd {
+            let writer: Box<dyn Write + Send> = match dup_fd {
                 Ok(fd) => {
                     use std::os::fd::FromRawFd;
                     // Enable O_NONBLOCK on the shared master file description so XOFF/SIGSTOP never blocks write().
@@ -419,16 +425,68 @@ impl PtySession {
                     let _ = child.wait();
                     return Err(err);
                 }
-            }
+            };
+            (
+                child,
+                pid,
+                killer,
+                reader,
+                writer,
+                PtyMasterHandle::Portable(pair.master),
+            )
         };
-        #[cfg(not(unix))]
-        let writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("take PTY writer failed: {err}"));
-            }
+
+        #[cfg(windows)]
+        let (actual_shell, mut child, pid, killer, mut reader, writer, master_handle) = {
+            let _ = shell_fell_back;
+            let effective_cwd = if wsl_distro.is_none() {
+                req.cwd.as_deref()
+            } else {
+                None
+            };
+            let (actual_shell, spawned) = match crate::win_conpty::spawn_win_conpty(
+                cols,
+                rows,
+                &shell,
+                &shell_args,
+                effective_cwd,
+                req.env_to_delete.as_deref(),
+                req.env.as_ref(),
+            ) {
+                Ok(s) => (shell.clone(), s),
+                Err(err) => match windows_pwsh::powershell_spawn_fallback(
+                    &shell,
+                    std::env::var("SystemRoot").ok().as_deref(),
+                ) {
+                    // Node's chain also retries inbox PowerShell, so a missing pwsh never leaves a dead tab.
+                    Some(fallback) => {
+                        let retry_args = powershell_fallback_args(req.command.as_deref());
+                        let s = crate::win_conpty::spawn_win_conpty(
+                            cols,
+                            rows,
+                            &fallback,
+                            &retry_args,
+                            effective_cwd,
+                            req.env_to_delete.as_deref(),
+                            req.env.as_ref(),
+                        )
+                        .map_err(|retry| {
+                            format!("spawn PTY command failed: {err}; {fallback} fallback: {retry}")
+                        })?;
+                        (fallback, s)
+                    }
+                    None => return Err(format!("spawn PTY command failed: {err}")),
+                },
+            };
+            (
+                actual_shell,
+                spawned.child,
+                Some(spawned.pid),
+                spawned.killer,
+                spawned.reader,
+                spawned.writer,
+                PtyMasterHandle::WinConPty(spawned.master),
+            )
         };
 
         let mut emulator = HeadlessEmulator::new(cols, rows, req.cwd.clone());
@@ -447,17 +505,16 @@ impl PtySession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        #[cfg(unix)]
         let pid_start_identity = pid.and_then(process_inspect::process_start_identity);
         let incarnation_id = Uuid::new_v4().to_string();
         let session = Arc::new(Self {
             session_id: req.session_id.clone(),
             incarnation_id: incarnation_id.clone(),
             pid,
-            #[cfg(unix)]
             pid_start_identity,
             created_at: now_ms,
             launch_agent: req.launch_agent.clone(),
+            terminal_handle,
             pane_key,
             wsl_distro,
             history_seeded,
@@ -484,30 +541,32 @@ impl PtySession {
                 pending_seq: 0,
                 pending_overflowed: false,
             }),
-            master: Mutex::new(Some(PtyMasterHandle::Portable(pair.master))),
+            master: Mutex::new(Some(master_handle)),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
         });
 
         #[cfg(windows)]
         let win_exit_code = {
-            let code_slot: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+            let code_slot: Arc<(Mutex<Option<i32>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
             let code_writer = code_slot.clone();
-            let sess_wait = session.clone();
+            let sess_weak = Arc::downgrade(&session);
             let _ = thread::Builder::new()
                 .name(format!("orca-wait-{}", req.session_id))
                 .spawn(move || {
-                    let code = child
-                        .wait()
-                        .map(|status| status.exit_code() as i32)
-                        .unwrap_or(0);
-                    if let Ok(mut slot) = code_writer.lock() {
+                    let code = child.wait_exit_code();
+                    let (lock, cv) = &*code_writer;
+                    if let Ok(mut slot) = lock.lock() {
                         *slot = Some(code);
+                        cv.notify_all();
                     }
                     // Give ConPTY a brief moment to flush final output bytes before closing the pseudo-console.
                     thread::sleep(Duration::from_millis(40));
-                    if let Ok(mut m) = sess_wait.master.lock() {
-                        *m = None;
+                    if let Some(sess_wait) = sess_weak.upgrade() {
+                        let old_master = sess_wait.master.lock().ok().and_then(|mut m| m.take());
+                        sess_wait.set_paused(false);
+                        drop(old_master);
                     }
                 });
             code_slot
@@ -588,21 +647,24 @@ impl PtySession {
                         Err(_) => break,
                         Ok(n) => {
                             let raw_chunk = &buf[..n];
+                            let mut answered_startup_query = false;
                             let filtered_buf: Vec<u8>;
                             let chunk: &[u8] = if session_ref
                                 .startup_query_authority
                                 .load(Ordering::Acquire)
                             {
                                 // Answer and strip ConPTY startup CPR/DA1 queries before a renderer attaches so
-                                // Windows ConPTY does not stall AND xterm.js does not send duplicate replies
-                                // into PowerShell PSReadLine stdin.
+                                // Windows ConPTY does not stall AND downstream VT models never send a second
+                                // `\x1b[1;1R` (decoded by ConPTY as VK_F3 into PowerShell PSReadLine stdin).
                                 let (filtered, answer_cpr, answer_da1) =
                                     filter_startup_queries(&mut query_carry, raw_chunk);
                                 if answer_cpr {
                                     let _ = session_ref.write_raw(b"\x1b[1;1R");
+                                    answered_startup_query = true;
                                 }
                                 if answer_da1 {
-                                    let _ = session_ref.write_raw(b"\x1b[?1;2c");
+                                    let _ = session_ref.write_raw(b"\x1b[?61;4c");
+                                    answered_startup_query = true;
                                 }
                                 filtered_buf = filtered;
                                 &filtered_buf
@@ -614,8 +676,10 @@ impl PtySession {
                             } else {
                                 raw_chunk
                             };
+                            #[cfg(not(windows))]
+                            let _ = answered_startup_query;
                             #[cfg(windows)]
-                            {
+                            if answered_startup_query || has_non_preamble_conpty_output(chunk) {
                                 let (lock, cv) = &*win_ready_reader;
                                 if let Ok(mut ready) = lock.lock() {
                                     if !*ready {
@@ -623,6 +687,9 @@ impl PtySession {
                                         cv.notify_all();
                                     }
                                 }
+                            }
+                            if chunk.is_empty() {
+                                continue;
                             }
                             let text = decode_utf8_stream(&mut utf8_carry, chunk);
                             let utf16_len = text.encode_utf16().count();
@@ -683,11 +750,27 @@ impl PtySession {
                     }
                 }
                 #[cfg(windows)]
-                let exit_code = win_exit_code
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .unwrap_or(0);
+                let exit_code = {
+                    let (lock, cv) = &*win_exit_code;
+                    if let Ok(mut guard) = lock.lock() {
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while guard.is_none() {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (next, timeout) =
+                                cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                            guard = next;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                        guard.unwrap_or(0)
+                    } else {
+                        0
+                    }
+                };
                 session_ref.is_alive.store(false, Ordering::Release);
                 on_exit(&session_id, &incarnation_id, exit_code);
                 // Drop the last Arc<PtySession> (freeing the VT grid) before returning pages to the OS.
@@ -733,7 +816,7 @@ impl PtySession {
         if let Some(command) = req
             .command
             .as_deref()
-            .filter(|c| is_typed_cmd_startup_command(&shell, c))
+            .filter(|c| is_typed_cmd_startup_command(&actual_shell, c))
         {
             let _ = session.write_raw(format!("{command}\r").as_bytes());
         }
@@ -800,6 +883,7 @@ impl PtySession {
             pid_start_identity,
             created_at: meta.created_at,
             launch_agent: meta.launch_agent,
+            terminal_handle: meta.terminal_handle,
             pane_key: meta.pane_key,
             wsl_distro: None,
             history_seeded: !meta.snapshot_ansi.is_empty(),
@@ -1000,6 +1084,7 @@ impl PtySession {
             created_at: self.created_at,
             cwd: snap.cwd,
             launch_agent: self.launch_agent.clone(),
+            terminal_handle: self.terminal_handle.clone(),
             pane_key: self.pane_key.clone(),
             launch_note: self.launch_note(),
             snapshot_ansi: snap.snapshot_ansi,
@@ -1127,6 +1212,13 @@ impl PtySession {
             .map_err(|err| format!("PTY flush failed: {err}"))
     }
 
+    pub fn write_client_input(&self, bytes: &[u8]) -> Result<(), String> {
+        if !bytes.is_empty() {
+            self.startup_query_authority.store(false, Ordering::Release);
+        }
+        self.write_raw(bytes)
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let cols = cols.clamp(1, MAX_TERMINAL_COLS);
         let rows = rows.clamp(1, MAX_TERMINAL_ROWS);
@@ -1213,27 +1305,33 @@ impl PtySession {
         }
         #[cfg(not(unix))]
         {
-            if sig_name == "SIGWINCH" {
-                // ConPTY repaint nudge: resize rows-1 -> rows without disturbing emulator state.
-                let (cols, rows) = self.size();
-                if rows > 1 {
-                    if let Ok(master_guard) = self.master.lock() {
-                        if let Some(master) = master_guard.as_ref() {
-                            let _ = master.resize(PtySize {
-                                rows: rows - 1,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
-                            let _ = master.resize(PtySize {
-                                rows,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+            match sig_name {
+                "SIGINT" => {
+                    let _ = self.write_raw(b"\x03");
+                }
+                "SIGWINCH" => {
+                    // ConPTY repaint nudge: resize rows-1 -> rows without disturbing emulator state.
+                    let (cols, rows) = self.size();
+                    if rows > 1 {
+                        if let Ok(master_guard) = self.master.lock() {
+                            if let Some(master) = master_guard.as_ref() {
+                                let _ = master.resize(PtySize {
+                                    rows: rows - 1,
+                                    cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                                let _ = master.resize(PtySize {
+                                    rows,
+                                    cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
                         }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -1379,6 +1477,12 @@ impl PtySession {
     }
 
     pub fn clear_scrollback(&self) {
+        #[cfg(windows)]
+        if let Ok(master_guard) = self.master.lock() {
+            if let Some(master) = master_guard.as_ref() {
+                master.clear();
+            }
+        }
         if let Ok(mut out) = self.output.lock() {
             out.emulator.clear_scrollback();
             out.push_clear();
@@ -1481,6 +1585,7 @@ impl PtySession {
             state: if alive { "running" } else { "exited" },
             shell_state: "ready",
             is_alive: alive,
+            terminal_handle: self.terminal_handle.clone(),
             pane_key: self.pane_key.clone(),
             wsl_distro: self.wsl_distro.clone(),
             pid: self.pid,
@@ -1507,6 +1612,9 @@ impl PtySession {
             "pid".into(),
             self.pid.map(Value::from).unwrap_or(Value::Null),
         );
+        if let Some(start_id) = self.pid_start_identity {
+            obj.insert("pidStartIdentity".into(), Value::String(start_id.to_string()));
+        }
         obj.insert("shellState".into(), Value::String("ready".into()));
         if self.history_seeded {
             obj.insert("historySeeded".into(), Value::Bool(true));
@@ -1544,6 +1652,29 @@ fn release_allocator_memory() {
 
 #[cfg(not(target_os = "macos"))]
 fn release_allocator_memory() {}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn has_non_preamble_conpty_output(chunk: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < chunk.len() {
+        if chunk[i..].starts_with(b"\x1b[1t") || chunk[i..].starts_with(b"\x1b[2t") {
+            i += 4;
+            continue;
+        }
+        if chunk[i..].starts_with(b"\x1b[?") {
+            let mut j = i + 3;
+            while j < chunk.len() && (chunk[j].is_ascii_digit() || chunk[j] == b';') {
+                j += 1;
+            }
+            if j < chunk.len() && (chunk[j] == b'h' || chunk[j] == b'l') {
+                i = j + 1;
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
 
 fn filter_startup_queries(query_carry: &mut Vec<u8>, chunk: &[u8]) -> (Vec<u8>, bool, bool) {
     let scan_buf: Vec<u8>;
@@ -1770,7 +1901,15 @@ fn resolve_windows_shell_command_args(
             "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh"
         ) =>
         {
-            vec!["-NoLogo".into()]
+            vec![
+                "-NoLogo".into(),
+                "-NoExit".into(),
+                "-Command".into(),
+                "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Console]::InputEncoding; $OutputEncoding = [Console]::OutputEncoding } catch {}".into(),
+            ]
+        }
+        _ if matches!(final_base.as_str(), "cmd.exe" | "cmd") => {
+            vec!["/K".into(), "chcp 65001 > nul".into()]
         }
         _ => Vec::new(),
     };
@@ -2040,7 +2179,13 @@ mod tests {
             &|| None,
         );
         assert_eq!(primary, user_args);
-        assert_eq!(powershell_fallback_args(None), vec!["-NoLogo"]);
+        let expected_interactive_ps = vec![
+            "-NoLogo".to_string(),
+            "-NoExit".to_string(),
+            "-Command".to_string(),
+            "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Console]::InputEncoding; $OutputEncoding = [Console]::OutputEncoding } catch {}".to_string(),
+        ];
+        assert_eq!(powershell_fallback_args(None), expected_interactive_ps);
         // Discovery finding no pwsh drops the configured args too; a found pwsh keeps them.
         let resolve = |found: Option<&str>| {
             let found = found.map(str::to_string);
@@ -2054,7 +2199,10 @@ mod tests {
                 &|| found.clone(),
             )
         };
-        assert_eq!(resolve(None), ("powershell.exe".to_string(), vec!["-NoLogo".to_string()]));
+        assert_eq!(
+            resolve(None),
+            ("powershell.exe".to_string(), expected_interactive_ps)
+        );
         assert_eq!(resolve(Some(pwsh)), (pwsh.to_string(), user_args.clone()));
         assert_eq!(
             powershell_fallback_args(Some("claude")),

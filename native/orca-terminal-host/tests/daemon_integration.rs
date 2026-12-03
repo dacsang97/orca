@@ -1342,6 +1342,104 @@ mod unix_tests {
         assert!(d2.0.wait().unwrap().success());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn accepts_v67_and_v68_handshakes_and_surfaces_terminal_handle() {
+        let dir = unique_temp_dir("v67compat");
+        let sock = dir.join("daemon.sock");
+        let tok_path = dir.join("daemon.tok");
+        let mut daemon = GuardChild(
+            Command::new(env!("CARGO_BIN_EXE_orca-terminal-host"))
+                .args([
+                    "--socket",
+                    sock.to_str().unwrap(),
+                    "--token",
+                    tok_path.to_str().unwrap(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn daemon"),
+        );
+        let token = wait_for_file(&tok_path, Duration::from_secs(5));
+
+        // 1. Outdated v66 must be rejected.
+        {
+            let mut s66 = UnixStream::connect(&sock).unwrap();
+            let mut r66 = BufReader::new(s66.try_clone().unwrap());
+            send_json(
+                &mut s66,
+                &json!({ "type": "hello", "version": 66, "token": token, "clientId": "c66", "role": "control" }),
+            );
+            let resp66 = read_json_line(&mut r66);
+            assert_eq!(resp66["ok"], false);
+            assert!(resp66["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Protocol version mismatch"));
+        }
+
+        // 2. Gorca Go v67 control + binary-v1 stream must succeed and surface terminalHandle.
+        let mut ctrl = UnixStream::connect(&sock).unwrap();
+        let mut ctrl_r = BufReader::new(ctrl.try_clone().unwrap());
+        send_json(
+            &mut ctrl,
+            &json!({ "type": "hello", "version": 67, "token": token, "clientId": "gorca-67", "role": "control" }),
+        );
+        let hello_resp = read_json_line(&mut ctrl_r);
+        assert_eq!(hello_resp["ok"], true);
+        assert!(hello_resp["daemonIdentity"]["startedAtMs"].as_u64().unwrap() > 0);
+
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let mut stream_r = BufReader::new(stream.try_clone().unwrap());
+        send_json(
+            &mut stream,
+            &json!({ "type": "hello", "version": 67, "token": token, "clientId": "gorca-67", "role": "stream", "streamFraming": "binary-v1" }),
+        );
+        assert_eq!(read_json_line(&mut stream_r)["ok"], true);
+
+        send_json(
+            &mut ctrl,
+            &json!({
+                "id": "ca-67",
+                "type": "createOrAttach",
+                "payload": {
+                    "sessionId": "s-67",
+                    "cols": 80,
+                    "rows": 24,
+                    "shellOverride": "/bin/sh",
+                    "env": { "ORCA_TERMINAL_HANDLE": "th-gorca-1" }
+                }
+            }),
+        );
+        let ca_resp = read_json_line(&mut ctrl_r);
+        assert_eq!(ca_resp["ok"], true);
+        assert!(ca_resp["payload"]["pidStartIdentity"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        send_json(
+            &mut ctrl,
+            &json!({ "id": "ls-67", "type": "listSessions", "payload": {} }),
+        );
+        let ls_resp = read_json_line(&mut ctrl_r);
+        assert_eq!(ls_resp["ok"], true);
+        assert_eq!(
+            ls_resp["payload"]["sessions"][0]["terminalHandle"],
+            "th-gorca-1"
+        );
+
+        send_json(
+            &mut ctrl,
+            &json!({ "id": "sd-67", "type": "shutdown", "payload": { "killSessions": true } }),
+        );
+        assert_eq!(read_json_line(&mut ctrl_r)["ok"], true);
+        drop(stream);
+        drop(ctrl);
+        assert!(daemon.0.wait().unwrap().success());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(windows)]

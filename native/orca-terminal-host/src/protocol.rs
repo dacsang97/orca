@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub const PROTOCOL_VERSION: u32 = 68;
+pub const MIN_COMPAT_PROTOCOL_VERSION: u32 = 67;
 pub const BINARY_STREAM_FRAMING: &str = "binary-v1";
 pub const NOTIFY_PREFIX: &str = "notify_";
 pub const DAEMON_EXIT_ENDPOINT_OCCUPIED: i32 = 20;
@@ -231,6 +232,8 @@ pub struct SessionInfo {
     pub state: &'static str,
     pub shell_state: &'static str,
     pub is_alive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_handle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pane_key: Option<String>,
     pub wsl_distro: Option<String>,
