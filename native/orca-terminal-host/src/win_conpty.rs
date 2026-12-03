@@ -121,7 +121,7 @@ type ClearPseudoConsoleFn = unsafe extern "system" fn(HPcon) -> HResult;
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(lib_file_name: *const u16) -> HModule;
-    fn GetProcAddress(module: HModule, proc_name: *const u8) -> *mut c_void;
+    fn GetProcAddress(module: HModule, proc_name: *const core::ffi::c_char) -> *mut c_void;
     fn CreatePipe(
         read_pipe: *mut Handle,
         write_pipe: *mut Handle,
@@ -243,17 +243,21 @@ fn candidate_bundled_conpty_dlls() -> Vec<PathBuf> {
 }
 
 unsafe fn load_conpty_from_module(module: HModule, bundled: bool) -> Option<ConPtyApi> {
-    let (create_sym, resize_sym, close_sym): (&[u8], &[u8], &[u8]) = if bundled {
+    let (create_sym, resize_sym, close_sym): (
+        &core::ffi::CStr,
+        &core::ffi::CStr,
+        &core::ffi::CStr,
+    ) = if bundled {
         (
-            b"ConptyCreatePseudoConsole\0",
-            b"ConptyResizePseudoConsole\0",
-            b"ConptyClosePseudoConsole\0",
+            c"ConptyCreatePseudoConsole",
+            c"ConptyResizePseudoConsole",
+            c"ConptyClosePseudoConsole",
         )
     } else {
         (
-            b"CreatePseudoConsole\0",
-            b"ResizePseudoConsole\0",
-            b"ClosePseudoConsole\0",
+            c"CreatePseudoConsole",
+            c"ResizePseudoConsole",
+            c"ClosePseudoConsole",
         )
     };
     let p_create = GetProcAddress(module, create_sym.as_ptr());
@@ -263,12 +267,12 @@ unsafe fn load_conpty_from_module(module: HModule, bundled: bool) -> Option<ConP
         return None;
     }
     let p_release = if bundled {
-        GetProcAddress(module, b"ConptyReleasePseudoConsole\0".as_ptr())
+        GetProcAddress(module, c"ConptyReleasePseudoConsole".as_ptr())
     } else {
         core::ptr::null_mut()
     };
     let p_clear = if bundled {
-        GetProcAddress(module, b"ConptyClearPseudoConsole\0".as_ptr())
+        GetProcAddress(module, c"ConptyClearPseudoConsole".as_ptr())
     } else {
         core::ptr::null_mut()
     };
