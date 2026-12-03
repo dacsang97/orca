@@ -6,19 +6,20 @@ import {
   ORCAD_VERSION,
   orcadArtifactFilenames
 } from '../../../../src/shared/remote-runtime/orcad-distribution/orcad-artifacts.ts'
+import { orcadStandaloneArtifactFilenames } from '../../../../src/shared/remote-runtime/orcad-distribution/orcad-standalone-artifacts.ts'
 import { readOrcadMobileWebAssetFilenames } from './orcad-mobile-web-bundle.mjs'
 
 /** The runtime enters through `.runtime-node`'s executableSha256 string, never its bytes (design D2). */
 export function computeOrcadFullVersion(
   artifactDir,
-  { target, agentBrowserFilename, rustHelperFilenames = [] }
+  { target, agentBrowserFilename, standalone = false, rustHelperFilenames = [] }
 ) {
   const hash = createHash('sha256')
   const skipMobileWeb = process.env.ORCAD_SKIP_MOBILE_WEB === '1'
-  for (const filename of orcadArtifactFilenames(
-    target,
-    readOrcadMobileWebAssetFilenames(artifactDir)
-  )) {
+  const filenames = standalone
+    ? orcadStandaloneArtifactFilenames(target, readOrcadMobileWebAssetFilenames(artifactDir))
+    : orcadArtifactFilenames(target, readOrcadMobileWebAssetFilenames(artifactDir))
+  for (const filename of filenames) {
     if (skipMobileWeb && filename === ORCAD_MOBILE_WEB_MANIFEST) {
       continue
     }

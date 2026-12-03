@@ -3,22 +3,6 @@ import { lazyZodSchema } from '../../schema/lazy-zod-schema'
 import type { MobilePairingConnectionMode } from './mobile-pairing-connection-mode'
 
 export const PAIRING_CREATE_OFFER_METHOD = 'pairing.createOffer'
-export const PAIRING_LIST_DEVICES_METHOD = 'pairing.listDevices'
-
-export const PairingListDevicesParamsSchema = lazyZodSchema(() => z.object({}).strict())
-
-export type SanitizedPairedDevice = {
-  id: string
-  name: string
-  scope: 'mobile' | 'runtime'
-  reach: 'this-computer' | 'network'
-  pairedAt: number
-  lastSeenAt: number
-}
-
-export type PairingListDevicesResult = {
-  devices: SanitizedPairedDevice[]
-}
 
 export const PairingCreateOfferParamsSchema = lazyZodSchema(() =>
   z
