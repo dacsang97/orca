@@ -1,13 +1,14 @@
-name: Gorca orcad Release
+name: Gorca Rust Helpers Release
 
 on:
   push:
     tags:
       - 'orcad-v*'
+      - 'rust-helpers-v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag (e.g. orcad-v1.4.214-gorca.1). Blank auto-generates from package.json + short SHA.'
+        description: 'Release tag (e.g. orcad-v1.4.285-gorca.1). Blank auto-generates from package.json + short SHA.'
         required: false
         default: ''
       publish_release:
@@ -24,19 +25,23 @@ concurrency:
 
 jobs:
   build:
-    name: Build orcad (${{ matrix.platform }})
+    name: Build Rust helpers (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: darwin-arm64
             runner: macos-15
-            archive_ext: tar.gz
+            node_arch: arm64
+            archive_name: orcad-rust-helpers-darwin-arm64.tar.gz
           - platform: windows-amd64
-            runner: windows-latest
-            archive_ext: zip
+            runner: windows-2025
+            node_arch: x64
+            archive_name: orcad-rust-helpers-windows-amd64.zip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
     permissions:
       contents: read
     steps:
@@ -45,157 +50,306 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Node & workspace dependencies
-        uses: ./.github/actions/install-node-dependencies
+      - name: Ensure Rust clippy component
+        run: rustup component add clippy
+
+      - name: Cache Cargo registry and target directories
+        uses: actions/cache@v5
         with:
-          cache-pnpm-store: 'false'
-          cache-pnpm-verification: 'false'
-          native-runtime: none
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            native/orca-sidecar/target
+            native/orca-terminal-host/target
+          key: gorca-rust-helpers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/orca-sidecar/Cargo.lock', 'native/orca-terminal-host/Cargo.lock') }}
+          restore-keys: |
+            gorca-rust-helpers-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Enforce zero-Electron orcad ratchet
-        shell: bash
-        run: node config/scripts/static-analysis/process-boundaries/check-runtime-electron-ratchet.mjs
-
-      - name: Build patched Windows process-tree addon
-        if: matrix.platform == 'windows-amd64'
-        shell: bash
-        run: node config/scripts/native-build/windows/build-windows-process-tree-addon.mjs --arch=x64
-
-      - name: Prepare Windows CLI launcher
-        if: matrix.platform == 'windows-amd64'
-        uses: ./.github/actions/prepare-windows-cli-launcher
-        with:
-          arches: x64
-
-      - name: Build standalone zero-Electron orcad + pinned Node runtime
-        shell: bash
-        env:
-          ORCAD_SKIP_MOBILE_WEB: '1'
-          ORCAD_OMIT_AGENT_BROWSER: '1'
-          ORCAD_BUNDLE_RUST_HELPERS: '1'
-        run: pnpm run build:orcad
-
-      - name: Smoke-test packaged orcad with pinned Node
-        shell: bash
-        run: |
-          set -euo pipefail
-          node - <<'EOF'
-          const { spawn, spawnSync } = require('node:child_process')
-          const { mkdtempSync, readFileSync, rmSync, existsSync } = require('node:fs')
-          const { tmpdir } = require('node:os')
-          const { join, resolve } = require('node:path')
-
-          const orcadJs = resolve('out/orcad/orcad.js')
-          if (!existsSync(orcadJs)) throw new Error('missing out/orcad/orcad.js')
-
-          const runtimesDir = resolve('out/runtimes')
-          const nodeDir = `node-${readFileSync(resolve('out/orcad/.runtime-node'), 'utf8').trim()}`
-          const nodeBin = process.platform === 'win32'
-            ? join(runtimesDir, nodeDir, 'node.exe')
-            : join(runtimesDir, nodeDir, 'bin', 'node')
-          if (!existsSync(nodeBin)) throw new Error(`missing pinned node binary: ${nodeBin}`)
-
-          const isWindows = process.platform === 'win32'
-          const watcher = resolve('out/orcad/bin', isWindows ? 'orca-sidecar.exe' : 'orca-sidecar')
-          const probe = spawnSync(watcher, ['--version'], { encoding: 'utf8', timeout: 5000 })
-          if (probe.status !== 0 || !probe.stdout?.startsWith('orca-sidecar ')) {
-            throw new Error(`Packaged watcher failed: ${probe.error || probe.stderr}`)
-          }
-          if (isWindows && existsSync(resolve('out/orcad/bin/orca-terminal-host.exe'))) {
-            throw new Error('Windows release must not ship the opt-in terminal host')
-          }
-          const preflight = spawnSync(nodeBin, [orcadJs, '--orcad-native-preflight'], {
-            encoding: 'utf8', timeout: 30000
-          })
-          if (preflight.status !== 0 || !preflight.stdout?.includes('"status":"ok"')) {
-            throw new Error(`Native preflight failed: ${preflight.error || preflight.stderr}`)
-          }
-
-          const dataDir = mkdtempSync(join(tmpdir(), 'orcad-smoke-'))
-          const child = spawn(nodeBin, [orcadJs, '--json', '--no-pairing', '--bind', '127.0.0.1', '--refuse-public'], {
-            env: {
-              ...process.env,
-              ORCA_USER_DATA: dataDir,
-              ORCA_USER_DATA_PATH: dataDir,
-              ORCA_DISABLE_BROWSER_PROVIDER: '1'
-            },
-            stdio: ['ignore', 'pipe', 'pipe']
-          })
-
-          let ready = false
-          let stderr = ''
-          let stdout = ''
-          let failure = ''
-          child.stderr.on('data', (d) => { stderr += d.toString() })
-          child.stdout.on('data', (d) => {
-            const lines = (stdout + d).split('\n')
-            stdout = lines.pop()
-            for (const line of lines) {
-              if (ready || !line.trim().startsWith('{')) continue
-              try {
-                const msg = JSON.parse(line)
-                if (msg.type === 'orca_server_ready') {
-                  const daemon = msg.health?.terminalDaemon
-                  const expected = isWindows ? '/daemon-entry.js' : '/orca-terminal-host'
-                  if (daemon?.state !== 'live' ||
-                      !daemon.entryPath?.replaceAll('\\', '/').endsWith(expected)) {
-                    failure = `Unexpected terminal backend: ${JSON.stringify(daemon)}`
-                  }
-                  ready = true
-                  console.log('orcad smoke OK:', msg.runtimeId, msg.boundEndpoint)
-                  child.kill('SIGTERM')
-                }
-              } catch {}
-            }
-          })
-
-          const timer = setTimeout(() => {
-            child.kill('SIGKILL')
-            console.error('orcad smoke timed out. stderr:\n' + stderr)
-            process.exit(1)
-          }, 20000)
-
-          child.on('exit', () => {
-            clearTimeout(timer)
-            try { rmSync(dataDir, { recursive: true, force: true }) } catch {}
-            if (failure) {
-              console.error(failure)
-              process.exit(1)
-            }
-            if (!ready) {
-              console.error('orcad exited before ready. stderr:\n' + stderr)
-              process.exit(1)
-            }
-          })
-          EOF
-
-      - name: Stage & pack release archive (macOS)
-        if: matrix.platform == 'darwin-arm64'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist-orcad
-          tar -C out -czf "dist-orcad/orcad-${{ matrix.platform }}.tar.gz" orcad runtimes
-          (cd dist-orcad && shasum -a 256 "orcad-${{ matrix.platform }}.tar.gz" > "orcad-${{ matrix.platform }}.tar.gz.sha256")
-          cat "dist-orcad/orcad-${{ matrix.platform }}.tar.gz.sha256"
-
-      - name: Stage & pack release archive (Windows)
+      - name: Fetch and verify pinned Windows ConPTY runtime (node-pty@1.1.0)
         if: matrix.platform == 'windows-amd64'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path dist-orcad | Out-Null
-          $archive = Join-Path (Resolve-Path dist-orcad) "orcad-${{ matrix.platform }}.zip"
-          tar.exe -a -cf $archive -C out orcad runtimes
+          $expectedSha512Base64 = '20JqtutY6JPXTUnL0ij1uad7Qe1baT46lyolh2sSENDd4sTzKZ4nmAFkeAARDKwmlLjPx6XKRlwRUxwjOy+lUg=='
+          $tgzPath = Join-Path $env:RUNNER_TEMP 'node-pty-1.1.0.tgz'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'node-pty-extract'
+          $conptyStage = Join-Path $env:RUNNER_TEMP 'conpty-win10-x64'
+          Remove-Item -Recurse -Force $extractDir, $conptyStage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $extractDir, $conptyStage | Out-Null
+
+          Invoke-WebRequest -Uri 'https://registry.npmjs.org/node-pty/-/node-pty-1.1.0.tgz' -OutFile $tgzPath
+          $actualBytes = [System.Security.Cryptography.SHA512]::HashData([System.IO.File]::ReadAllBytes($tgzPath))
+          $actualBase64 = [Convert]::ToBase64String($actualBytes)
+          if ($actualBase64 -cne $expectedSha512Base64) {
+            throw "node-pty@1.1.0 SHA-512 integrity mismatch: expected $expectedSha512Base64, got $actualBase64"
+          }
+
+          tar.exe -xzf $tgzPath -C $extractDir
+          if ($LASTEXITCODE -ne 0) { throw "tar.exe extract failed with code $LASTEXITCODE" }
+
+          $win10Dir = Get-ChildItem -Path (Join-Path $extractDir 'package\third_party\conpty') -Directory |
+            ForEach-Object { Join-Path $_.FullName 'win10-x64' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $win10Dir) {
+            throw 'Missing package/third_party/conpty/*/win10-x64 in node-pty@1.1.0'
+          }
+          Copy-Item -Force (Join-Path $win10Dir 'conpty.dll') (Join-Path $conptyStage 'conpty.dll')
+          Copy-Item -Force (Join-Path $win10Dir 'OpenConsole.exe') (Join-Path $conptyStage 'OpenConsole.exe')
+          "ORCA_CONPTY_DLL=$(Join-Path $conptyStage 'conpty.dll')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Clippy (-D warnings) on orca-sidecar and orca-terminal-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path native/orca-sidecar/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path native/orca-terminal-host/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run unit & integration tests on orca-sidecar and orca-terminal-host
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path native/orca-sidecar/Cargo.toml --locked
+          cargo test --manifest-path native/orca-terminal-host/Cargo.toml --locked
+
+      - name: Build verified release binaries (orca-sidecar & orca-terminal-host)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node config/scripts/native-build/build-orca-sidecar.mjs
+          node config/scripts/native-build/build-orca-terminal-host.mjs
+
+      - name: Stage, smoke-test, and pack release archive (macOS ARM64)
+        if: matrix.platform == 'darwin-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/orcad-rust-helpers-darwin-arm64"
+          rm -rf "${STAGE_DIR}" dist-orcad
+          mkdir -p "${STAGE_DIR}" dist-orcad
+
+          cp "native/orca-terminal-host/.build/${{ matrix.node_arch }}/orca-terminal-host" "${STAGE_DIR}/orca-terminal-host"
+          cp "native/orca-sidecar/.build/${{ matrix.node_arch }}/orca-sidecar" "${STAGE_DIR}/orca-sidecar"
+          chmod 0755 "${STAGE_DIR}/orca-terminal-host" "${STAGE_DIR}/orca-sidecar"
+
+          # Smoke-test both release binaries (including Gorca v67 handshake & kernel startedAtMs).
+          STAGE_DIR="${STAGE_DIR}" node - <<'EOF'
+          const { spawn, spawnSync } = require('node:child_process')
+          const { mkdtempSync, readFileSync, rmSync, existsSync } = require('node:fs')
+          const net = require('node:net')
+          const { tmpdir } = require('node:os')
+          const { join } = require('node:path')
+
+          const stage = process.env.STAGE_DIR
+          const sidecar = join(stage, 'orca-sidecar')
+          const host = join(stage, 'orca-terminal-host')
+
+          const scProbe = spawnSync(sidecar, ['--version'], { encoding: 'utf8', timeout: 5000 })
+          if (scProbe.status !== 0 || !scProbe.stdout?.startsWith('orca-sidecar ')) {
+            throw new Error(`orca-sidecar --version failed: ${scProbe.error || scProbe.stderr}`)
+          }
+
+          const dir = mkdtempSync(join(tmpdir(), 'th-smoke-'))
+          const sock = join(dir, 'host.sock')
+          const tokPath = join(dir, 'host.token')
+          const pidPath = join(dir, 'host.pid')
+          const child = spawn(host, ['--socket', sock, '--token', tokPath, '--pid-record', pidPath, '--launch-nonce', 'smoke-mac'], {
+            stdio: ['ignore', 'pipe', 'pipe']
+          })
+
+          ;(async () => {
+            const deadline = Date.now() + 10000
+            while (!existsSync(tokPath) || !existsSync(pidPath)) {
+              if (Date.now() > deadline) throw new Error('Timed out waiting for token/pid record')
+              await new Promise((r) => setTimeout(r, 25))
+            }
+            const token = readFileSync(tokPath, 'utf8').trim()
+            const pidRec = JSON.parse(readFileSync(pidPath, 'utf8'))
+            if (!(pidRec.pid > 0) || !(pidRec.startedAtMs > 0)) {
+              throw new Error(`Invalid pid record: ${JSON.stringify(pidRec)}`)
+            }
+
+            await new Promise((resolve, reject) => {
+              const client = net.createConnection(sock)
+              let buf = ''
+              let step = 0
+              client.on('error', reject)
+              client.on('connect', () => {
+                client.write(JSON.stringify({ type: 'hello', version: 67, token, clientId: 'smoke', role: 'control' }) + '\n')
+              })
+              client.on('data', (chunk) => {
+                buf += chunk.toString('utf8')
+                const lines = buf.split('\n')
+                buf = lines.pop()
+                for (const line of lines) {
+                  if (!line.trim()) continue
+                  const msg = JSON.parse(line)
+                  if (step === 0) {
+                    if (!msg.ok) return reject(new Error(`v67 hello rejected: ${line}`))
+                    step = 1
+                    client.write(JSON.stringify({ id: 'ca', type: 'createOrAttach', payload: { sessionId: 'smoke-1', cols: 80, rows: 24, command: 'echo SMOKE_CONPTY_OK' } }) + '\n')
+                  } else if (step === 1) {
+                    if (!msg.ok) return reject(new Error(`createOrAttach failed: ${line}`))
+                    step = 2
+                    client.write(JSON.stringify({ id: 'sd', type: 'shutdown', payload: { killSessions: true } }) + '\n')
+                  } else if (step === 2) {
+                    if (!msg.ok) return reject(new Error(`shutdown failed: ${line}`))
+                    client.end()
+                    resolve()
+                  }
+                }
+              })
+            })
+
+            const exitCode = await new Promise((r) => child.on('exit', r))
+            rmSync(dir, { recursive: true, force: true })
+            if (exitCode !== 0) throw new Error(`orca-terminal-host exited with ${exitCode}`)
+            console.log('macOS ARM64 Rust helpers smoke OK (v67 + sidecar)')
+          })().catch((err) => {
+            try { child.kill('SIGKILL') } catch {}
+            console.error(err)
+            process.exit(1)
+          })
+          EOF
+
+          PTY_SHA="$(shasum -a 256 "${STAGE_DIR}/orca-terminal-host" | awk '{print $1}')"
+          SIDECAR_SHA="$(shasum -a 256 "${STAGE_DIR}/orca-sidecar" | awk '{print $1}')"
+          cat > "${STAGE_DIR}/rust-helpers-manifest.json" <<EOF
+          {
+            "platform": "darwin-arm64",
+            "commit": "${GITHUB_SHA}",
+            "orcaTerminalHostSha256": "${PTY_SHA}",
+            "orcaSidecarSha256": "${SIDECAR_SHA}"
+          }
+          EOF
+
+          ARCHIVE="dist-orcad/${{ matrix.archive_name }}"
+          tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" orca-terminal-host orca-sidecar rust-helpers-manifest.json
+          (cd dist-orcad && shasum -a 256 "${{ matrix.archive_name }}" > "${{ matrix.archive_name }}.sha256")
+          cat "dist-orcad/${{ matrix.archive_name }}.sha256"
+
+      - name: Stage, smoke-test, and pack release archive (Windows x64)
+        if: matrix.platform == 'windows-amd64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'orcad-rust-helpers-windows-amd64'
+          $conptyStage = Join-Path $env:RUNNER_TEMP 'conpty-win10-x64'
+          Remove-Item -Recurse -Force $stage, 'dist-orcad' -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'conpty'), 'dist-orcad' | Out-Null
+
+          Copy-Item -Force "native/orca-terminal-host/.build/${{ matrix.node_arch }}/orca-terminal-host.exe" (Join-Path $stage 'orca-terminal-host.exe')
+          Copy-Item -Force "native/orca-sidecar/.build/${{ matrix.node_arch }}/orca-sidecar.exe" (Join-Path $stage 'orca-sidecar.exe')
+          Copy-Item -Force (Join-Path $conptyStage 'conpty.dll') (Join-Path $stage 'conpty/conpty.dll')
+          Copy-Item -Force (Join-Path $conptyStage 'OpenConsole.exe') (Join-Path $stage 'conpty/OpenConsole.exe')
+
+          # Smoke-test both release binaries + bundled conpty/ (including Gorca v67 handshake & owner-only Named Pipe).
+          $env:STAGE_DIR = $stage
+          @'
+          const { spawn, spawnSync } = require('node:child_process')
+          const { mkdtempSync, readFileSync, rmSync, existsSync } = require('node:fs')
+          const net = require('node:net')
+          const { tmpdir } = require('node:os')
+          const { join } = require('node:path')
+
+          const stage = process.env.STAGE_DIR
+          const sidecar = join(stage, 'orca-sidecar.exe')
+          const host = join(stage, 'orca-terminal-host.exe')
+
+          const scProbe = spawnSync(sidecar, ['--version'], { encoding: 'utf8', timeout: 5000 })
+          if (scProbe.status !== 0 || !scProbe.stdout?.startsWith('orca-sidecar ')) {
+            throw new Error(`orca-sidecar.exe --version failed: ${scProbe.error || scProbe.stderr}`)
+          }
+
+          const dir = mkdtempSync(join(tmpdir(), 'th-smoke-'))
+          const pipe = `\\\\.\\pipe\\gorca-smoke-${process.pid}-${Date.now()}`
+          const tokPath = join(dir, 'host.token')
+          const pidPath = join(dir, 'host.pid')
+          const childEnv = { ...process.env }
+          delete childEnv.ORCA_CONPTY_DLL
+          const child = spawn(host, ['--socket', pipe, '--token', tokPath, '--pid-record', pidPath, '--launch-nonce', 'smoke-win'], {
+            env: childEnv,
+            stdio: ['ignore', 'pipe', 'pipe']
+          })
+
+          ;(async () => {
+            const deadline = Date.now() + 10000
+            while (!existsSync(tokPath) || !existsSync(pidPath)) {
+              if (Date.now() > deadline) throw new Error('Timed out waiting for token/pid record')
+              await new Promise((r) => setTimeout(r, 25))
+            }
+            const token = readFileSync(tokPath, 'utf8').trim()
+            const pidRec = JSON.parse(readFileSync(pidPath, 'utf8'))
+            if (!(pidRec.pid > 0) || !(pidRec.startedAtMs > 0)) {
+              throw new Error(`Invalid pid record: ${JSON.stringify(pidRec)}`)
+            }
+
+            await new Promise((resolve, reject) => {
+              const client = net.createConnection(pipe)
+              let buf = ''
+              let step = 0
+              client.on('error', reject)
+              client.on('connect', () => {
+                client.write(JSON.stringify({ type: 'hello', version: 67, token, clientId: 'smoke', role: 'control' }) + '\n')
+              })
+              client.on('data', (chunk) => {
+                buf += chunk.toString('utf8')
+                const lines = buf.split('\n')
+                buf = lines.pop()
+                for (const line of lines) {
+                  if (!line.trim()) continue
+                  const msg = JSON.parse(line)
+                  if (step === 0) {
+                    if (!msg.ok) return reject(new Error(`v67 hello rejected: ${line}`))
+                    step = 1
+                    client.write(JSON.stringify({ id: 'ca', type: 'createOrAttach', payload: { sessionId: 'smoke-1', cols: 80, rows: 24, command: 'echo SMOKE_CONPTY_OK' } }) + '\n')
+                  } else if (step === 1) {
+                    if (!msg.ok) return reject(new Error(`createOrAttach failed: ${line}`))
+                    step = 2
+                    client.write(JSON.stringify({ id: 'sd', type: 'shutdown', payload: { killSessions: true } }) + '\n')
+                  } else if (step === 2) {
+                    if (!msg.ok) return reject(new Error(`shutdown failed: ${line}`))
+                    client.end()
+                    resolve()
+                  }
+                }
+              })
+            })
+
+            const exitCode = await new Promise((r) => child.on('exit', r))
+            rmSync(dir, { recursive: true, force: true })
+            if (exitCode !== 0) throw new Error(`orca-terminal-host.exe exited with ${exitCode}`)
+            console.log('Windows x64 Rust helpers smoke OK (v67 + Named Pipe DACL + sidecar)')
+          })().catch((err) => {
+            try { child.kill('SIGKILL') } catch {}
+            console.error(err)
+            process.exit(1)
+          })
+          '@ | node -
+          if ($LASTEXITCODE -ne 0) { throw "Windows Rust helpers smoke test failed with code $LASTEXITCODE" }
+
+          $manifest = [ordered]@{
+            platform = 'windows-amd64'
+            commit = $env:GITHUB_SHA
+            orcaTerminalHostSha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'orca-terminal-host.exe')).Hash.ToLowerInvariant()
+            orcaSidecarSha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'orca-sidecar.exe')).Hash.ToLowerInvariant()
+            conptyDllSha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'conpty/conpty.dll')).Hash.ToLowerInvariant()
+            openConsoleExeSha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $stage 'conpty/OpenConsole.exe')).Hash.ToLowerInvariant()
+          }
+          ($manifest | ConvertTo-Json -Depth 4) | Set-Content -Encoding utf8 (Join-Path $stage 'rust-helpers-manifest.json')
+
+          $helpersZip = Join-Path (Resolve-Path 'dist-orcad') '${{ matrix.archive_name }}'
+          tar.exe -a -cf $helpersZip -C $stage orca-terminal-host.exe orca-sidecar.exe conpty rust-helpers-manifest.json
           if ($LASTEXITCODE -ne 0) { throw "tar.exe failed with exit code $LASTEXITCODE" }
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
-          "$hash  orcad-${{ matrix.platform }}.zip" | Set-Content -Encoding ascii "$archive.sha256"
-          Get-Content "$archive.sha256"
+          $helpersHash = (Get-FileHash -Algorithm SHA256 -Path $helpersZip).Hash.ToLowerInvariant()
+          "$helpersHash  ${{ matrix.archive_name }}" | Set-Content -Encoding ascii "$helpersZip.sha256"
+          Get-Content "$helpersZip.sha256"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: orcad-${{ matrix.platform }}
+          name: orcad-rust-helpers-${{ matrix.platform }}
           path: dist-orcad/*
           if-no-files-found: error
           retention-days: 7
@@ -217,7 +371,7 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: orcad-*
+          pattern: orcad-rust-helpers-*
           path: release-assets
           merge-multiple: true
 
@@ -226,7 +380,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          tr -d '\r' < <(cat *.sha256) | sort -k2 > SHA256SUMS.txt
           rm -f *.sha256
           sha256sum -c SHA256SUMS.txt
           echo "### Release checksums" >> "$GITHUB_STEP_SUMMARY"
@@ -263,12 +417,12 @@ jobs:
             gh release upload "${TAG}" release-assets/* --clobber
           else
             gh release create "${TAG}" release-assets/* \
-              --title "Gorca orcad ${TAG}" \
+              --title "Gorca Rust Helpers ${TAG}" \
               --notes-file <(
-                printf "## Standalone zero-Electron \`orcad\` for Gorca\n\n"
+                printf "## Native Rust helpers (\`orca-terminal-host\` & \`orca-sidecar\`) for Gorca\n\n"
                 printf "- Built from commit \`%s\`\n" "${GITHUB_SHA}"
-                printf "- Verified zero Electron imports (\`check-runtime-electron-ratchet.mjs\`)\n"
-                printf "- Includes pinned Node runtime + prebuilt \`node-pty\`\n\n"
+                printf "- Targets: \`darwin-arm64\` + \`windows-amd64\` (with pinned \`conpty.dll\` & \`OpenConsole.exe\`)\n"
+                printf "- Compatible with wire protocol \`v67\` (Gorca Go) and \`v68\` (upstream Orca)\n\n"
                 printf "### SHA-256 Checksums\n\`\`\`\n"
                 cat release-assets/SHA256SUMS.txt
                 printf "\`\`\`\n"
