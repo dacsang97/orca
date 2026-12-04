@@ -17,6 +17,7 @@ import {
   readPeImportedDllNames
 } from './windows/windows-pe-imports.mjs'
 import glibcVerification from './linux/verify-linux-glibc-floor.cjs'
+import { ensureRustupTarget } from './rustup-target.mjs'
 
 const TARGETS = {
   darwin: { arm64: 'aarch64-apple-darwin', x64: 'x86_64-apple-darwin' },
@@ -38,33 +39,21 @@ const FINGERPRINT_FILES = [
   'native/orca-terminal-host/src/endpoint.rs',
   'native/orca-terminal-host/src/framing.rs',
   'native/orca-terminal-host/src/handover.rs',
+  'native/orca-terminal-host/src/macos_login_watch.rs',
   'native/orca-terminal-host/src/main.rs',
   'native/orca-terminal-host/src/process_inspect.rs',
   'native/orca-terminal-host/src/protocol.rs',
   'native/orca-terminal-host/src/server.rs',
   'native/orca-terminal-host/src/session.rs',
+  'native/orca-terminal-host/src/spawn_admission.rs',
+  'native/orca-terminal-host/src/win_conpty.rs',
+  'native/orca-terminal-host/src/windows_pwsh.rs',
   'config/scripts/native-build/build-orca-terminal-host.mjs'
 ]
 
 function resolveLinuxMuslTarget(arch) {
   const muslTarget = LINUX_MUSL_TARGETS[arch]
-  if (!muslTarget) {
-    return null
-  }
-  const installed = spawnSync('rustup', ['target', 'list', '--installed'], { encoding: 'utf8' })
-  if (installed.status !== 0) {
-    return null
-  }
-  if (
-    installed.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .includes(muslTarget)
-  ) {
-    return muslTarget
-  }
-  const add = spawnSync('rustup', ['target', 'add', muslTarget], { stdio: 'inherit' })
-  return add.status === 0 ? muslTarget : null
+  return muslTarget && ensureRustupTarget(muslTarget) ? muslTarget : null
 }
 
 export function orcaTerminalHostFingerprint(root, platform, arch) {
@@ -106,6 +95,10 @@ export function buildOrcaTerminalHost(
   const muslTarget =
     platform === 'linux' && arch === process.arch ? resolveLinuxMuslTarget(arch) : null
   const target = muslTarget ?? (arch === process.arch ? null : (TARGETS[platform]?.[arch] ?? null))
+  // Why: rustup installs only the host std, so x64 packaging on arm64 Mac runners failed with E0463.
+  if (target && platform === 'darwin') {
+    ensureRustupTarget(target, { cwd: crateRoot })
+  }
   const manifestPath = join(crateRoot, 'Cargo.toml')
   const targetDir = join(crateRoot, 'target')
   const env = {

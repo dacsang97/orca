@@ -2,11 +2,16 @@ use crate::emulator::HeadlessEmulator;
 #[cfg(unix)]
 use crate::handover::{AdoptedChildKiller, HandoverSessionMeta};
 use crate::process_inspect;
+#[cfg(windows)]
+use crate::windows_pwsh;
+use crate::windows_pwsh::{is_powershell_family, shell_base_name};
 use crate::protocol::{
     CreateOrAttachPayload, PendingOutputRecord, SessionInfo, TakePendingOutputResult,
     TerminalSnapshot, TerminalVisibleProjectionSnapshot, MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS,
 };
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+#[cfg(unix)]
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty};
+use portable_pty::{ChildKiller, PtySize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{Read, Write};
@@ -21,7 +26,19 @@ const MAX_PENDING_RECORDS: usize = 4096;
 const PAUSE_FAILSAFE: Duration = Duration::from_secs(5);
 
 pub type StreamSink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
-pub type ExitCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type ExitCallback = Arc<dyn Fn(&str, &str, i32) + Send + Sync>;
+
+#[cfg(unix)]
+pub struct UnixProcessObservation {
+    pub observation_epoch: u64,
+    pub shell_pid: Option<u32>,
+    pub shell_start_identity: Option<u64>,
+    pub tty: Option<String>,
+    pub foreground_pgrp: Option<i32>,
+    pub foreground_process: Option<String>,
+    pub foreground_process_start_identity: Option<u64>,
+    pub has_bg_children: bool,
+}
 
 pub enum StreamEvent {
     Data {
@@ -116,14 +133,18 @@ impl SessionOutputState {
 }
 
 enum PtyMasterHandle {
+    #[cfg(unix)]
     Portable(Box<dyn MasterPty + Send>),
     #[cfg(unix)]
     Adopted(std::os::fd::OwnedFd),
+    #[cfg(windows)]
+    WinConPty(crate::win_conpty::WinConPtyMaster),
 }
 
 impl PtyMasterHandle {
     fn resize(&self, size: PtySize) -> Result<(), String> {
         match self {
+            #[cfg(unix)]
             Self::Portable(m) => m
                 .resize(size)
                 .map_err(|err| format!("PTY resize failed: {err}")),
@@ -143,6 +164,15 @@ impl PtyMasterHandle {
                 }
                 Ok(())
             }
+            #[cfg(windows)]
+            Self::WinConPty(m) => m.resize(size.cols, size.rows),
+        }
+    }
+
+    #[cfg(windows)]
+    fn clear(&self) {
+        match self {
+            Self::WinConPty(m) => m.clear(),
         }
     }
 
@@ -259,10 +289,10 @@ pub struct PtySession {
     pub session_id: String,
     pub incarnation_id: String,
     pub pid: Option<u32>,
-    #[cfg(unix)]
     pid_start_identity: Option<u64>,
     pub created_at: u64,
     pub launch_agent: Option<String>,
+    pub terminal_handle: Option<String>,
     pub pane_key: Option<String>,
     pub wsl_distro: Option<String>,
     pub history_seeded: bool,
@@ -290,65 +320,77 @@ impl PtySession {
     ) -> Result<Arc<Self>, String> {
         let cols = req.cols.clamp(1, MAX_TERMINAL_COLS);
         let rows = req.rows.clamp(1, MAX_TERMINAL_ROWS);
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|err| format!("openpty failed: {err}"))?;
-
         let wsl_distro = resolve_wsl_distro(req);
-        let (shell, shell_args) = resolve_shell(req, wsl_distro.as_deref());
-        let mut cmd = CommandBuilder::new(&shell);
-        for arg in &shell_args {
-            cmd.arg(arg);
-        }
-        if wsl_distro.is_none() {
-            if let Some(ref cwd) = req.cwd {
-                if !cwd.is_empty() {
-                    cmd.cwd(cwd);
-                }
-            }
-        }
-        if let Some(ref to_delete) = req.env_to_delete {
-            for key in to_delete {
-                cmd.env_remove(key);
-            }
-        }
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
+        let (shell, shell_args, shell_fell_back) = resolve_shell(req, wsl_distro.as_deref());
+        let mut terminal_handle = None;
         let mut pane_key = None;
         if let Some(ref extra_env) = req.env {
             for (k, v) in extra_env {
+                if k == "ORCA_TERMINAL_HANDLE" && !v.is_empty() {
+                    terminal_handle = Some(v.clone());
+                }
                 if k == "ORCA_PANE_KEY" {
                     pane_key = Some(v.clone());
                 }
-                cmd.env(k, v);
             }
         }
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|err| format!("spawn PTY command failed: {err}"))?;
-        let pid = child.process_id();
-        let killer = child.clone_killer();
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("clone PTY reader failed: {err}"));
-            }
-        };
-        // On Unix, dup the master FD into a plain File instead of portable-pty's take_writer(),
-        // because portable-pty's UnixMasterWriter::drop writes "\n<VEOF>" (Ctrl-D) into the PTY,
-        // which would terminate a live shell during SCM_RIGHTS handover.
         #[cfg(unix)]
-        let writer: Box<dyn Write + Send> = {
+        let (mut child, pid, killer, mut reader, writer, master_handle) = {
+            let pty_system = native_pty_system();
+            let pair = pty_system
+                .openpty(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|err| format!("openpty failed: {err}"))?;
+
+            let mut cmd = CommandBuilder::new(&shell);
+            for arg in &shell_args {
+                cmd.arg(arg);
+            }
+            if wsl_distro.is_none() {
+                if let Some(ref cwd) = req.cwd {
+                    if !cwd.is_empty() {
+                        cmd.cwd(cwd);
+                    }
+                }
+            }
+            if let Some(ref to_delete) = req.env_to_delete {
+                for key in to_delete {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            if let Some(ref extra_env) = req.env {
+                for (k, v) in extra_env {
+                    cmd.env(k, v);
+                }
+            }
+            if shell_fell_back {
+                cmd.env("SHELL", &shell);
+            }
+
+            let mut child = pair
+                .slave
+                .spawn_command(cmd)
+                .map_err(|err| format!("spawn PTY command failed: {err}"))?;
+            let pid = child.process_id();
+            let killer = child.clone_killer();
+            let reader = match pair.master.try_clone_reader() {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("clone PTY reader failed: {err}"));
+                }
+            };
+            // On Unix, dup the master FD into a plain File instead of portable-pty's take_writer(),
+            // because portable-pty's UnixMasterWriter::drop writes "\n<VEOF>" (Ctrl-D) into the PTY,
+            // which would terminate a live shell during SCM_RIGHTS handover.
             let dup_fd = pair
                 .master
                 .as_raw_fd()
@@ -365,7 +407,7 @@ impl PtySession {
                         Ok(fd)
                     }
                 });
-            match dup_fd {
+            let writer: Box<dyn Write + Send> = match dup_fd {
                 Ok(fd) => {
                     use std::os::fd::FromRawFd;
                     // Enable O_NONBLOCK on the shared master file description so XOFF/SIGSTOP never blocks write().
@@ -383,16 +425,68 @@ impl PtySession {
                     let _ = child.wait();
                     return Err(err);
                 }
-            }
+            };
+            (
+                child,
+                pid,
+                killer,
+                reader,
+                writer,
+                PtyMasterHandle::Portable(pair.master),
+            )
         };
-        #[cfg(not(unix))]
-        let writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("take PTY writer failed: {err}"));
-            }
+
+        #[cfg(windows)]
+        let (actual_shell, mut child, pid, killer, mut reader, writer, master_handle) = {
+            let _ = shell_fell_back;
+            let effective_cwd = if wsl_distro.is_none() {
+                req.cwd.as_deref()
+            } else {
+                None
+            };
+            let (actual_shell, spawned) = match crate::win_conpty::spawn_win_conpty(
+                cols,
+                rows,
+                &shell,
+                &shell_args,
+                effective_cwd,
+                req.env_to_delete.as_deref(),
+                req.env.as_ref(),
+            ) {
+                Ok(s) => (shell.clone(), s),
+                Err(err) => match windows_pwsh::powershell_spawn_fallback(
+                    &shell,
+                    std::env::var("SystemRoot").ok().as_deref(),
+                ) {
+                    // Node's chain also retries inbox PowerShell, so a missing pwsh never leaves a dead tab.
+                    Some(fallback) => {
+                        let retry_args = powershell_fallback_args(req.command.as_deref());
+                        let s = crate::win_conpty::spawn_win_conpty(
+                            cols,
+                            rows,
+                            &fallback,
+                            &retry_args,
+                            effective_cwd,
+                            req.env_to_delete.as_deref(),
+                            req.env.as_ref(),
+                        )
+                        .map_err(|retry| {
+                            format!("spawn PTY command failed: {err}; {fallback} fallback: {retry}")
+                        })?;
+                        (fallback, s)
+                    }
+                    None => return Err(format!("spawn PTY command failed: {err}")),
+                },
+            };
+            (
+                actual_shell,
+                spawned.child,
+                Some(spawned.pid),
+                spawned.killer,
+                spawned.reader,
+                spawned.writer,
+                PtyMasterHandle::WinConPty(spawned.master),
+            )
         };
 
         let mut emulator = HeadlessEmulator::new(cols, rows, req.cwd.clone());
@@ -411,17 +505,16 @@ impl PtySession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        #[cfg(unix)]
         let pid_start_identity = pid.and_then(process_inspect::process_start_identity);
         let incarnation_id = Uuid::new_v4().to_string();
         let session = Arc::new(Self {
             session_id: req.session_id.clone(),
             incarnation_id: incarnation_id.clone(),
             pid,
-            #[cfg(unix)]
             pid_start_identity,
             created_at: now_ms,
             launch_agent: req.launch_agent.clone(),
+            terminal_handle,
             pane_key,
             wsl_distro,
             history_seeded,
@@ -448,30 +541,32 @@ impl PtySession {
                 pending_seq: 0,
                 pending_overflowed: false,
             }),
-            master: Mutex::new(Some(PtyMasterHandle::Portable(pair.master))),
+            master: Mutex::new(Some(master_handle)),
             writer: Mutex::new(writer),
             killer: Mutex::new(killer),
         });
 
         #[cfg(windows)]
         let win_exit_code = {
-            let code_slot: Arc<Mutex<Option<i32>>> = Arc::new(Mutex::new(None));
+            let code_slot: Arc<(Mutex<Option<i32>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
             let code_writer = code_slot.clone();
-            let sess_wait = session.clone();
+            let sess_weak = Arc::downgrade(&session);
             let _ = thread::Builder::new()
                 .name(format!("orca-wait-{}", req.session_id))
                 .spawn(move || {
-                    let code = child
-                        .wait()
-                        .map(|status| status.exit_code() as i32)
-                        .unwrap_or(0);
-                    if let Ok(mut slot) = code_writer.lock() {
+                    let code = child.wait_exit_code();
+                    let (lock, cv) = &*code_writer;
+                    if let Ok(mut slot) = lock.lock() {
                         *slot = Some(code);
+                        cv.notify_all();
                     }
                     // Give ConPTY a brief moment to flush final output bytes before closing the pseudo-console.
                     thread::sleep(Duration::from_millis(40));
-                    if let Ok(mut m) = sess_wait.master.lock() {
-                        *m = None;
+                    if let Some(sess_wait) = sess_weak.upgrade() {
+                        let old_master = sess_wait.master.lock().ok().and_then(|mut m| m.take());
+                        sess_wait.set_paused(false);
+                        drop(old_master);
                     }
                 });
             code_slot
@@ -551,24 +646,40 @@ impl PtySession {
                         }
                         Err(_) => break,
                         Ok(n) => {
-                            let chunk = &buf[..n];
-                            if session_ref.startup_query_authority.load(Ordering::Acquire) {
-                                // Answer ConPTY startup CPR/DA1 queries before a renderer attaches so
-                                // Windows ConPTY does not stall waiting for cursor position reports.
-                                let (answer_cpr, answer_da1) =
-                                    scan_startup_queries(&mut query_carry, chunk);
+                            let raw_chunk = &buf[..n];
+                            let mut answered_startup_query = false;
+                            let filtered_buf: Vec<u8>;
+                            let chunk: &[u8] = if session_ref
+                                .startup_query_authority
+                                .load(Ordering::Acquire)
+                            {
+                                // Answer and strip ConPTY startup CPR/DA1 queries before a renderer attaches so
+                                // Windows ConPTY does not stall AND downstream VT models never send a second
+                                // `\x1b[1;1R` (decoded by ConPTY as VK_F3 into PowerShell PSReadLine stdin).
+                                let (filtered, answer_cpr, answer_da1) =
+                                    filter_startup_queries(&mut query_carry, raw_chunk);
                                 if answer_cpr {
                                     let _ = session_ref.write_raw(b"\x1b[1;1R");
+                                    answered_startup_query = true;
                                 }
                                 if answer_da1 {
-                                    let _ = session_ref.write_raw(b"\x1b[?1;2c");
+                                    let _ = session_ref.write_raw(b"\x1b[?61;4c");
+                                    answered_startup_query = true;
                                 }
+                                filtered_buf = filtered;
+                                &filtered_buf
                             } else if !query_carry.is_empty() {
-                                query_carry.clear();
-                                query_carry.shrink_to_fit();
-                            }
+                                let mut combined = std::mem::take(&mut query_carry);
+                                combined.extend_from_slice(raw_chunk);
+                                filtered_buf = combined;
+                                &filtered_buf
+                            } else {
+                                raw_chunk
+                            };
+                            #[cfg(not(windows))]
+                            let _ = answered_startup_query;
                             #[cfg(windows)]
-                            {
+                            if answered_startup_query || has_non_preamble_conpty_output(chunk) {
                                 let (lock, cv) = &*win_ready_reader;
                                 if let Ok(mut ready) = lock.lock() {
                                     if !*ready {
@@ -576,6 +687,9 @@ impl PtySession {
                                         cv.notify_all();
                                     }
                                 }
+                            }
+                            if chunk.is_empty() {
+                                continue;
                             }
                             let text = decode_utf8_stream(&mut utf8_carry, chunk);
                             let utf16_len = text.encode_utf16().count();
@@ -636,13 +750,29 @@ impl PtySession {
                     }
                 }
                 #[cfg(windows)]
-                let exit_code = win_exit_code
-                    .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .unwrap_or(0);
+                let exit_code = {
+                    let (lock, cv) = &*win_exit_code;
+                    if let Ok(mut guard) = lock.lock() {
+                        let deadline = Instant::now() + Duration::from_millis(200);
+                        while guard.is_none() {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (next, timeout) =
+                                cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
+                            guard = next;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                        guard.unwrap_or(0)
+                    } else {
+                        0
+                    }
+                };
                 session_ref.is_alive.store(false, Ordering::Release);
-                on_exit(&session_id, &incarnation_id);
+                on_exit(&session_id, &incarnation_id, exit_code);
                 // Drop the last Arc<PtySession> (freeing the VT grid) before returning pages to the OS.
                 drop(session_ref);
                 sink(StreamEvent::Exit {
@@ -679,6 +809,16 @@ impl PtySession {
                     }
                 }
             }
+        }
+
+        // Typed after ConPTY's first output; see is_typed_cmd_startup_command.
+        #[cfg(windows)]
+        if let Some(command) = req
+            .command
+            .as_deref()
+            .filter(|c| is_typed_cmd_startup_command(&actual_shell, c))
+        {
+            let _ = session.write_raw(format!("{command}\r").as_bytes());
         }
 
         Ok(session)
@@ -743,6 +883,7 @@ impl PtySession {
             pid_start_identity,
             created_at: meta.created_at,
             launch_agent: meta.launch_agent,
+            terminal_handle: meta.terminal_handle,
             pane_key: meta.pane_key,
             wsl_distro: None,
             history_seeded: !meta.snapshot_ansi.is_empty(),
@@ -886,7 +1027,7 @@ impl PtySession {
                     });
                 }
                 session_ref.is_alive.store(false, Ordering::Release);
-                on_exit(&session_id, &incarnation_id);
+                on_exit(&session_id, &incarnation_id, 0);
                 drop(session_ref);
                 sink(StreamEvent::Exit {
                     session_id,
@@ -943,6 +1084,7 @@ impl PtySession {
             created_at: self.created_at,
             cwd: snap.cwd,
             launch_agent: self.launch_agent.clone(),
+            terminal_handle: self.terminal_handle.clone(),
             pane_key: self.pane_key.clone(),
             launch_note: self.launch_note(),
             snapshot_ansi: snap.snapshot_ansi,
@@ -1070,6 +1212,13 @@ impl PtySession {
             .map_err(|err| format!("PTY flush failed: {err}"))
     }
 
+    pub fn write_client_input(&self, bytes: &[u8]) -> Result<(), String> {
+        if !bytes.is_empty() {
+            self.startup_query_authority.store(false, Ordering::Release);
+        }
+        self.write_raw(bytes)
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let cols = cols.clamp(1, MAX_TERMINAL_COLS);
         let rows = rows.clamp(1, MAX_TERMINAL_ROWS);
@@ -1156,27 +1305,33 @@ impl PtySession {
         }
         #[cfg(not(unix))]
         {
-            if sig_name == "SIGWINCH" {
-                // ConPTY repaint nudge: resize rows-1 -> rows without disturbing emulator state.
-                let (cols, rows) = self.size();
-                if rows > 1 {
-                    if let Ok(master_guard) = self.master.lock() {
-                        if let Some(master) = master_guard.as_ref() {
-                            let _ = master.resize(PtySize {
-                                rows: rows - 1,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
-                            let _ = master.resize(PtySize {
-                                rows,
-                                cols,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+            match sig_name {
+                "SIGINT" => {
+                    let _ = self.write_raw(b"\x03");
+                }
+                "SIGWINCH" => {
+                    // ConPTY repaint nudge: resize rows-1 -> rows without disturbing emulator state.
+                    let (cols, rows) = self.size();
+                    if rows > 1 {
+                        if let Ok(master_guard) = self.master.lock() {
+                            if let Some(master) = master_guard.as_ref() {
+                                let _ = master.resize(PtySize {
+                                    rows: rows - 1,
+                                    cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                                let _ = master.resize(PtySize {
+                                    rows,
+                                    cols,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
                         }
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -1250,17 +1405,68 @@ impl PtySession {
         }
         #[cfg(unix)]
         {
-            let master_fd = self
+            let pgrp = self
                 .master
                 .lock()
                 .ok()
-                .and_then(|m| m.as_ref().and_then(|inner| inner.as_raw_fd()));
-            process_inspect::foreground_process_name(master_fd, self.pid)
+                .and_then(|m| m.as_ref().and_then(|inner| process_inspect::foreground_pgrp(inner.as_raw_fd())));
+            process_inspect::foreground_process_name_from_pgrp(pgrp, self.pid)
         }
         #[cfg(not(unix))]
         {
             process_inspect::foreground_process_name(self.pid)
         }
+    }
+
+    #[cfg(unix)]
+    pub fn observe_unix_process<F: FnOnce() -> u64>(
+        &self,
+        alloc_epoch: F,
+    ) -> Option<UnixProcessObservation> {
+        if !self.is_alive() {
+            return None;
+        }
+        // Allocate the epoch under the master lock alongside tcgetpgrp so overlapping
+        // inspections on the same PTY cannot assign a higher epoch to an older observation.
+        let (observation_epoch, tty, foreground_pgrp) = match self.master.lock() {
+            Ok(m) => {
+                let fd = m.as_ref().and_then(PtyMasterHandle::as_raw_fd);
+                let tty = process_inspect::tty_name(fd);
+                let pgrp = process_inspect::foreground_pgrp(fd);
+                let epoch = alloc_epoch();
+                (epoch, tty, pgrp)
+            }
+            Err(_) => (alloc_epoch(), None, None),
+        };
+        let live_shell_start = self.pid.and_then(process_inspect::process_start_identity);
+        // Reject a recycled PID if the live start identity no longer matches the spawned shell.
+        let shell_start_identity = match (live_shell_start, self.pid_start_identity) {
+            (Some(live), Some(expected)) if live != expected => None,
+            (live, _) => live,
+        };
+        let foreground_process =
+            process_inspect::foreground_process_name_from_pgrp(foreground_pgrp, self.pid);
+        let foreground_process_start_identity = foreground_pgrp
+            .filter(|&pgrp| pgrp > 0)
+            .and_then(|pgrp| {
+                let pgrp_u32 = pgrp as u32;
+                if self.pid == Some(pgrp_u32) {
+                    shell_start_identity
+                } else {
+                    process_inspect::process_start_identity(pgrp_u32)
+                }
+            });
+        let has_bg_children = self.pid.is_some_and(process_inspect::has_child_processes);
+        Some(UnixProcessObservation {
+            observation_epoch,
+            shell_pid: self.pid,
+            shell_start_identity,
+            tty,
+            foreground_pgrp,
+            foreground_process,
+            foreground_process_start_identity,
+            has_bg_children,
+        })
     }
 
     pub fn has_child_processes(&self) -> bool {
@@ -1271,6 +1477,12 @@ impl PtySession {
     }
 
     pub fn clear_scrollback(&self) {
+        #[cfg(windows)]
+        if let Ok(master_guard) = self.master.lock() {
+            if let Some(master) = master_guard.as_ref() {
+                master.clear();
+            }
+        }
         if let Ok(mut out) = self.output.lock() {
             out.emulator.clear_scrollback();
             out.push_clear();
@@ -1373,6 +1585,7 @@ impl PtySession {
             state: if alive { "running" } else { "exited" },
             shell_state: "ready",
             is_alive: alive,
+            terminal_handle: self.terminal_handle.clone(),
             pane_key: self.pane_key.clone(),
             wsl_distro: self.wsl_distro.clone(),
             pid: self.pid,
@@ -1399,6 +1612,9 @@ impl PtySession {
             "pid".into(),
             self.pid.map(Value::from).unwrap_or(Value::Null),
         );
+        if let Some(start_id) = self.pid_start_identity {
+            obj.insert("pidStartIdentity".into(), Value::String(start_id.to_string()));
+        }
         obj.insert("shellState".into(), Value::String("ready".into()));
         if self.history_seeded {
             obj.insert("historySeeded".into(), Value::Bool(true));
@@ -1437,7 +1653,30 @@ fn release_allocator_memory() {
 #[cfg(not(target_os = "macos"))]
 fn release_allocator_memory() {}
 
-fn scan_startup_queries(query_carry: &mut Vec<u8>, chunk: &[u8]) -> (bool, bool) {
+#[cfg_attr(unix, allow(dead_code))]
+fn has_non_preamble_conpty_output(chunk: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < chunk.len() {
+        if chunk[i..].starts_with(b"\x1b[1t") || chunk[i..].starts_with(b"\x1b[2t") {
+            i += 4;
+            continue;
+        }
+        if chunk[i..].starts_with(b"\x1b[?") {
+            let mut j = i + 3;
+            while j < chunk.len() && (chunk[j].is_ascii_digit() || chunk[j] == b';') {
+                j += 1;
+            }
+            if j < chunk.len() && (chunk[j] == b'h' || chunk[j] == b'l') {
+                i = j + 1;
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn filter_startup_queries(query_carry: &mut Vec<u8>, chunk: &[u8]) -> (Vec<u8>, bool, bool) {
     let scan_buf: Vec<u8>;
     let scan: &[u8] = if query_carry.is_empty() {
         chunk
@@ -1445,26 +1684,41 @@ fn scan_startup_queries(query_carry: &mut Vec<u8>, chunk: &[u8]) -> (bool, bool)
         scan_buf = [&query_carry[..], chunk].concat();
         &scan_buf
     };
-    let cpr_end = scan
-        .windows(4)
-        .rposition(|w| w == b"\x1b[6n")
-        .map(|i| i + 4);
-    let da1_end = scan
-        .windows(3)
-        .rposition(|w| w == b"\x1b[c")
-        .map(|i| i + 3)
-        .max(
-            scan.windows(4)
-                .rposition(|w| w == b"\x1b[0c")
-                .map(|i| i + 4),
-        );
-    // Keep only the unmatched tail of scan (at most 3 bytes) so multi-byte
-    // split queries match and completed queries are never answered twice.
-    let consumed = cpr_end.unwrap_or(0).max(da1_end.unwrap_or(0));
-    let tail_start = consumed.max(scan.len().saturating_sub(3));
     query_carry.clear();
-    query_carry.extend_from_slice(&scan[tail_start..]);
-    (cpr_end.is_some(), da1_end.is_some())
+    let mut out = Vec::with_capacity(scan.len());
+    let mut answer_cpr = false;
+    let mut answer_da1 = false;
+    let mut i = 0;
+    while i < scan.len() {
+        let rest = &scan[i..];
+        if rest.starts_with(b"\x1b[6n") {
+            answer_cpr = true;
+            i += 4;
+            continue;
+        }
+        if rest.starts_with(b"\x1b[0c") {
+            answer_da1 = true;
+            i += 4;
+            continue;
+        }
+        if rest.starts_with(b"\x1b[c") {
+            answer_da1 = true;
+            i += 3;
+            continue;
+        }
+        // Hold a trailing partial prefix of `\x1b[6n`, `\x1b[c`, or `\x1b[0c` for the next chunk.
+        if rest.len() <= 3
+            && (b"\x1b[6n".starts_with(rest)
+                || b"\x1b[0c".starts_with(rest)
+                || b"\x1b[c".starts_with(rest))
+        {
+            query_carry.extend_from_slice(rest);
+            break;
+        }
+        out.push(scan[i]);
+        i += 1;
+    }
+    (out, answer_cpr, answer_da1)
 }
 
 fn decode_utf8_stream(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
@@ -1567,6 +1821,7 @@ fn resolve_windows_shell_command_args(
     wsl_distro: Option<&str>,
     cwd: Option<&str>,
     ps_impl: Option<&str>,
+    find_pwsh: &dyn Fn() -> Option<String>,
 ) -> (String, Vec<String>) {
     if let Some(distro) = wsl_distro {
         let mut args = vec!["-d".to_string(), distro.to_string()];
@@ -1589,28 +1844,39 @@ fn resolve_windows_shell_command_args(
     }
 
     let mut chosen = shell.to_string();
-    let base = chosen
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&chosen)
-        .to_ascii_lowercase();
-    if matches!(base.as_str(), "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh") {
-        if let Some(impl_name) = ps_impl {
-            match impl_name.to_ascii_lowercase().as_str() {
-                "pwsh" | "pwsh.exe" => chosen = "pwsh.exe".to_string(),
-                "powershell" | "powershell.exe" | "windows-powershell" => {
-                    chosen = "powershell.exe".to_string()
+    if is_powershell_family(&chosen) {
+        let is_pwsh = shell_base_name(&chosen).starts_with("pwsh");
+        // A path of the requested family is the exe main already resolved; keep it.
+        let bare = !chosen.contains(['\\', '/']);
+        match ps_impl.map(str::to_ascii_lowercase).as_deref() {
+            Some("pwsh" | "pwsh.exe") if bare || !is_pwsh => chosen = "pwsh.exe".to_string(),
+            Some("powershell" | "powershell.exe" | "windows-powershell") if bare || is_pwsh => {
+                chosen = "powershell.exe".to_string()
+            }
+            Some("auto") if bare => {
+                if let Some(pwsh) = find_pwsh() {
+                    chosen = pwsh;
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+        // A bare pwsh goes through PATH, where the Store alias stub may sit; spawn the found exe or
+        // inbox PowerShell, as Node does when 7+ is missing.
+        if shell_base_name(&chosen).starts_with("pwsh") && !chosen.contains(['\\', '/']) {
+            match find_pwsh() {
+                Some(pwsh) => chosen = pwsh,
+                // Args configured for pwsh may be pwsh-only; same rule as the spawn retry.
+                None => return ("powershell.exe".to_string(), powershell_fallback_args(command)),
             }
         }
     }
 
-    let final_base = chosen
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&chosen)
-        .to_ascii_lowercase();
+    let final_base = shell_base_name(&chosen);
+    // Typed in by PtySession::spawn; user shell args are dropped as for any startup command. `/d` keeps
+    // AutoRun out as the `/d /c` path does, and `/k` hides the banner.
+    if command.is_some_and(|c| is_typed_cmd_startup_command(&chosen, c)) {
+        return (chosen, vec!["/d".into(), "/k".into(), "rem".into()]);
+    }
     if let Some(cmd) = command.filter(|c| !c.is_empty()) {
         let args = if matches!(
             final_base.as_str(),
@@ -1635,16 +1901,61 @@ fn resolve_windows_shell_command_args(
             "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh"
         ) =>
         {
-            vec!["-NoLogo".into()]
+            vec![
+                "-NoLogo".into(),
+                "-NoExit".into(),
+                "-Command".into(),
+                "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Console]::InputEncoding; $OutputEncoding = [Console]::OutputEncoding } catch {}".into(),
+            ]
+        }
+        _ if matches!(final_base.as_str(), "cmd.exe" | "cmd") => {
+            vec!["/K".into(), "chcp 65001 > nul".into()]
         }
         _ => Vec::new(),
     };
     (chosen, args)
 }
 
-fn resolve_shell(req: &CreateOrAttachPayload, wsl_distro: Option<&str>) -> (String, Vec<String>) {
+/// Args for inbox PowerShell standing in for a missing or failed pwsh: Orca's own startup args, without the user's custom shell
+/// args, which may be pwsh-only (e.g. `-WorkingDirectory`) and make 5.1 exit at once.
+fn powershell_fallback_args(command: Option<&str>) -> Vec<String> {
+    resolve_windows_shell_command_args(
+        "powershell.exe",
+        command,
+        None,
+        None,
+        None,
+        None,
+        &|| None,
+    )
+    .1
+}
+
+/// cmd.exe's input line limit; a longer typed line would be truncated silently.
+const CMD_INPUT_MAX_UTF16_UNITS: usize = 8191;
+
+/// A startup command that must be typed into cmd.exe rather than passed to it: portable-pty escapes
+/// `"` as `\"` on the CreateProcessW command line, which cmd.exe reads literally. Control bytes stay on
+/// argv: each CR/LF would submit a separate cmd line, so prompt text could run as commands.
+fn is_typed_cmd_startup_command(shell: &str, command: &str) -> bool {
+    command.contains('"')
+        && !command.chars().any(|c| c.is_ascii_control())
+        && command.encode_utf16().count() < CMD_INPUT_MAX_UTF16_UNITS
+        && matches!(shell_base_name(shell).as_str(), "cmd" | "cmd.exe")
+}
+
+/// Returns the program, its args, and whether a missing Unix shell was replaced by a fallback.
+fn resolve_shell(
+    req: &CreateOrAttachPayload,
+    wsl_distro: Option<&str>,
+) -> (String, Vec<String>, bool) {
     #[cfg(windows)]
     {
+        let terminal_path = req.env.as_ref().and_then(|env| {
+            env.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                .map(|(_, value)| value.clone())
+        });
         let default_shell = req
             .shell_override
             .clone()
@@ -1663,48 +1974,66 @@ fn resolve_shell(req: &CreateOrAttachPayload, wsl_distro: Option<&str>) -> (Stri
             .or_else(|| std::env::var("ORCA_TERMINAL_WINDOWS_SHELL").ok())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "powershell.exe".to_string());
-        resolve_windows_shell_command_args(
+        let (shell, args) = resolve_windows_shell_command_args(
             &default_shell,
             req.command.as_deref(),
             req.terminal_shell_args.as_deref(),
             wsl_distro,
             req.cwd.as_deref(),
             req.terminal_windows_power_shell_implementation.as_deref(),
-        )
+            &|| windows_pwsh::find_installed_pwsh(terminal_path.as_deref()),
+        );
+        (shell, args, false)
     }
     #[cfg(unix)]
     {
         let _ = wsl_distro;
-        if let Some(ref command) = req.command {
-            if !command.is_empty() {
-                let sh = req
-                    .shell_override
-                    .clone()
-                    .or_else(|| std::env::var("SHELL").ok())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "/bin/sh".to_string());
-                return (sh, vec!["-c".into(), command.clone()]);
-            }
-        }
-        if let Some(ref override_shell) = req.shell_override {
-            if !override_shell.is_empty() {
-                return (
-                    override_shell.clone(),
-                    req.terminal_shell_args.clone().unwrap_or_default(),
-                );
-            }
-        }
-        let sh = std::env::var("SHELL")
-            .ok()
+        let requested = req
+            .shell_override
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("SHELL").ok())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string());
-        (sh, req.terminal_shell_args.clone().unwrap_or_default())
+        let sh = resolve_unix_shell_path(&requested);
+        let fell_back = sh != requested;
+        let args = match req.command.as_deref().filter(|c| !c.is_empty()) {
+            Some(command) => vec!["-c".into(), command.to_string()],
+            // Configured args target the missing shell and could make the fallback exit.
+            None if fell_back => Vec::new(),
+            None => req.terminal_shell_args.clone().unwrap_or_default(),
+        };
+        (sh, args, fell_back)
     }
+}
+
+/// Node's resolveUnixShellPath selection; keeps the input when no fallback is runnable.
+#[cfg(unix)]
+fn resolve_unix_shell_path(shell: &str) -> String {
+    let runnable = |path: &str| {
+        let Ok(c_path) = std::ffi::CString::new(path) else {
+            return false;
+        };
+        // SAFETY: c_path is a valid NUL-terminated C string that outlives the call.
+        let executable = unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0;
+        executable && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    };
+    if !std::path::Path::new(shell).is_absolute() || runnable(shell) {
+        return shell.to_string();
+    }
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .find(|candidate| runnable(candidate))
+        .unwrap_or(shell)
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_utf8_stream, resolve_windows_shell_command_args, scan_startup_queries};
+    use super::{
+        decode_utf8_stream, filter_startup_queries, is_typed_cmd_startup_command,
+        powershell_fallback_args, resolve_windows_shell_command_args,
+    };
 
     fn next_rand(state: &mut u64) -> u64 {
         *state ^= *state << 13;
@@ -1780,12 +2109,15 @@ mod tests {
             stream.extend(std::iter::repeat_n(b'y', post));
 
             let mut carry = Vec::new();
+            let mut filtered_out = Vec::new();
             let mut cpr_hits = 0usize;
             let mut da1_hits = 0usize;
             let mut pos = 0;
             while pos < stream.len() {
                 let step = ((next_rand(&mut rng) % 4) as usize + 1).min(stream.len() - pos);
-                let (cpr, da1) = scan_startup_queries(&mut carry, &stream[pos..pos + step]);
+                let (filtered, cpr, da1) =
+                    filter_startup_queries(&mut carry, &stream[pos..pos + step]);
+                filtered_out.extend_from_slice(&filtered);
                 if cpr {
                     cpr_hits += 1;
                 }
@@ -1794,9 +2126,123 @@ mod tests {
                 }
                 pos += step;
             }
+            filtered_out.extend_from_slice(&carry);
+            let mut expected = Vec::with_capacity(pre + post);
+            expected.extend(std::iter::repeat_n(b'x', pre));
+            expected.extend(std::iter::repeat_n(b'y', post));
             assert_eq!(cpr_hits, usize::from(exp_cpr), "CPR count mismatch for {stream:?}");
             assert_eq!(da1_hits, usize::from(exp_da1), "DA1 count mismatch for {stream:?}");
+            assert_eq!(filtered_out, expected, "stripped bytes mismatch for {stream:?}");
         }
+    }
+
+    #[test]
+    fn windows_powershell_auto_uses_found_pwsh_and_keeps_resolved_paths() {
+        let pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe";
+        let inbox = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let resolve = |shell: &str, ps_impl: &str, found: Option<&str>| {
+            let found = found.map(str::to_string);
+            resolve_windows_shell_command_args(
+                shell,
+                None,
+                None,
+                None,
+                None,
+                Some(ps_impl),
+                &|| found.clone(),
+            )
+            .0
+        };
+        // STA-21938: Auto opened 5.1 even with pwsh installed.
+        assert_eq!(resolve("powershell.exe", "auto", Some(pwsh)), pwsh);
+        assert_eq!(resolve("powershell.exe", "auto", None), "powershell.exe");
+        assert_eq!(resolve("powershell.exe", "pwsh.exe", Some(pwsh)), pwsh);
+        assert_eq!(resolve("powershell.exe", "pwsh.exe", None), "powershell.exe");
+        assert_eq!(resolve("pwsh.exe", "auto", None), "powershell.exe");
+        // Main sends an absolute path with its settled implementation; neither is rewritten.
+        assert_eq!(resolve(pwsh, "pwsh.exe", None), pwsh);
+        assert_eq!(resolve(inbox, "powershell.exe", Some(pwsh)), inbox);
+        assert_eq!(resolve(inbox, "auto", Some(pwsh)), inbox);
+    }
+
+    #[test]
+    fn powershell_fallback_drops_user_shell_args_but_keeps_the_startup_command() {
+        let user_args = vec!["-WorkingDirectory".to_string(), "~".to_string()];
+        let pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe";
+        let (_, primary) = resolve_windows_shell_command_args(
+            pwsh,
+            None,
+            Some(&user_args),
+            None,
+            None,
+            None,
+            &|| None,
+        );
+        assert_eq!(primary, user_args);
+        let expected_interactive_ps = vec![
+            "-NoLogo".to_string(),
+            "-NoExit".to_string(),
+            "-Command".to_string(),
+            "try { [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [Console]::InputEncoding; $OutputEncoding = [Console]::OutputEncoding } catch {}".to_string(),
+        ];
+        assert_eq!(powershell_fallback_args(None), expected_interactive_ps);
+        // Discovery finding no pwsh drops the configured args too; a found pwsh keeps them.
+        let resolve = |found: Option<&str>| {
+            let found = found.map(str::to_string);
+            resolve_windows_shell_command_args(
+                "powershell.exe",
+                None,
+                Some(&user_args),
+                None,
+                None,
+                Some("pwsh.exe"),
+                &|| found.clone(),
+            )
+        };
+        assert_eq!(
+            resolve(None),
+            ("powershell.exe".to_string(), expected_interactive_ps)
+        );
+        assert_eq!(resolve(Some(pwsh)), (pwsh.to_string(), user_args.clone()));
+        assert_eq!(
+            powershell_fallback_args(Some("claude")),
+            vec!["-NoLogo", "-Command", "claude"]
+        );
+    }
+
+    #[test]
+    fn quoted_cmd_startup_command_is_typed_not_passed_on_the_command_line() {
+        let user_args = vec!["/f".to_string()];
+        let resolve = |command: Option<&str>| {
+            resolve_windows_shell_command_args(
+                "cmd.exe",
+                command,
+                Some(&user_args),
+                None,
+                None,
+                None,
+                &|| None,
+            )
+        };
+        let quoted = r#"claude "--" "two words""#;
+        let (shell, args) = resolve(Some(quoted));
+        assert_eq!(shell, "cmd.exe");
+        assert_eq!(args, vec!["/d", "/k", "rem"]);
+        assert!(is_typed_cmd_startup_command("cmd.exe", quoted));
+        assert!(!is_typed_cmd_startup_command("cmd.exe", "echo two words"));
+        assert!(!is_typed_cmd_startup_command("powershell.exe", quoted));
+        for multi_line in ["claude \"a\nb\"", "claude \"a\"\r\n", "claude \"a\rdel x\""] {
+            assert!(!is_typed_cmd_startup_command("cmd.exe", multi_line));
+            assert_eq!(resolve(Some(multi_line)).1, vec!["/d", "/c", multi_line]);
+        }
+        for control in ["claude \"a\tb\"", "claude \"a\u{7f}\""] {
+            assert!(!is_typed_cmd_startup_command("cmd.exe", control));
+        }
+        let at_limit = format!("\"{}\"", "\u{1F600}".repeat(4094));
+        assert_eq!(at_limit.encode_utf16().count(), 8190);
+        assert!(is_typed_cmd_startup_command("cmd.exe", &at_limit));
+        let over_limit = format!("{at_limit}x");
+        assert!(!is_typed_cmd_startup_command("cmd.exe", &over_limit));
     }
 
     #[test]
@@ -1808,8 +2254,9 @@ mod tests {
             None,
             None,
             Some("pwsh"),
+            &|| Some(r"C:\Program Files\PowerShell\7\pwsh.exe".to_string()),
         );
-        assert_eq!(sh, "pwsh.exe");
+        assert_eq!(sh, r"C:\Program Files\PowerShell\7\pwsh.exe");
         assert_eq!(args, vec!["-NoLogo", "-Command", "echo hi"]);
 
         let (sh, args) = resolve_windows_shell_command_args(
@@ -1819,6 +2266,7 @@ mod tests {
             None,
             None,
             None,
+            &|| None,
         );
         assert_eq!(sh, r"C:\Program Files\Git\bin\bash.exe");
         assert_eq!(args, vec!["-c", "echo hi"]);
@@ -1830,6 +2278,7 @@ mod tests {
             None,
             None,
             None,
+            &|| None,
         );
         assert_eq!(sh, "cmd.exe");
         assert_eq!(args, vec!["/d", "/c", "echo hi"]);
@@ -1841,6 +2290,7 @@ mod tests {
             Some("Ubuntu"),
             Some(r"\\wsl.localhost\Ubuntu\home\user\repo"),
             None,
+            &|| None,
         );
         assert_eq!(sh, "wsl.exe");
         assert_eq!(
@@ -1859,5 +2309,44 @@ mod tests {
         );
         assert!(super::is_wsl_shell_name(Some("wsl.exe")));
         assert!(!super::is_wsl_shell_name(Some("powershell.exe")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_falls_back_when_requested_absolute_shell_is_missing() {
+        let payload =
+            |shell: &str, command: Option<&str>| -> crate::protocol::CreateOrAttachPayload {
+                serde_json::from_value(serde_json::json!({
+                    "sessionId": "s",
+                    "cols": 80,
+                    "rows": 24,
+                    "shellOverride": shell,
+                    "terminalShellArgs": ["-l"],
+                    "command": command,
+                }))
+                .unwrap()
+            };
+        let first_installed = ["/bin/zsh", "/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap();
+        let missing = "/nonexistent/orca-missing-shell";
+
+        let resolved = super::resolve_shell(&payload(missing, None), None);
+        assert_eq!(resolved, (first_installed.to_string(), Vec::new(), true));
+
+        let resolved = super::resolve_shell(&payload(missing, Some("echo hi")), None);
+        assert_eq!(resolved.0, first_installed);
+        assert_eq!(resolved.1, vec!["-c", "echo hi"]);
+
+        let resolved = super::resolve_shell(&payload("/bin/sh", None), None);
+        assert_eq!(
+            resolved,
+            ("/bin/sh".to_string(), vec!["-l".to_string()], false)
+        );
+
+        let resolved = super::resolve_shell(&payload("orca-missing-shell", None), None);
+        assert_eq!(resolved.0, "orca-missing-shell");
+        assert!(!resolved.2);
     }
 }

@@ -3,10 +3,15 @@ mod emulator;
 mod endpoint;
 mod framing;
 mod handover;
+mod macos_login_watch;
 mod process_inspect;
 mod protocol;
 mod server;
 mod session;
+mod spawn_admission;
+#[cfg(windows)]
+mod win_conpty;
+mod windows_pwsh;
 
 use crate::cli::DaemonArgs;
 use crate::endpoint::{write_pid_record, write_secret_file, DaemonListener, EndpointError};
@@ -17,6 +22,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    enable_windows_console_ctrl_c();
+
+    #[cfg(unix)]
+    reset_unix_child_signals();
+
     #[cfg(unix)]
     if let Some(code) = maybe_run_send_handover_cli() {
         return code;
@@ -49,11 +60,13 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let started_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
     let pid = std::process::id();
+    let started_at_ms = kernel_process_start_ms(pid).unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    });
     let launch_nonce = args
         .launch_nonce
         .clone()
@@ -92,11 +105,77 @@ fn main() -> ExitCode {
         spawner_exec_path: args.spawner_exec_path,
     };
 
-    if let Err(err) = server::run_server(listener, token, identity, args.login_session_watch) {
+    if let Err(err) = server::run_server(
+        listener,
+        token,
+        identity,
+        args.login_session_watch,
+        args.spawn_admission_enforce,
+    ) {
         eprintln!("[orca-terminal-host] server error: {err}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn kernel_process_start_ms(pid: u32) -> Option<u64> {
+    // Win32 FILETIME is 100-ns intervals since 1601-01-01 UTC; Unix epoch offset is 116444736000000000.
+    const UNIX_EPOCH_FT: u64 = 116_444_736_000_000_000;
+    let ft = process_inspect::process_start_identity(pid)?;
+    ft.checked_sub(UNIX_EPOCH_FT).map(|delta| delta / 10_000)
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_process_start_ms(pid: u32) -> Option<u64> {
+    // On macOS, process_start_identity returns Unix epoch microseconds.
+    process_inspect::process_start_identity(pid).map(|us| us / 1_000)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn kernel_process_start_ms(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn enable_windows_console_ctrl_c() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: *const core::ffi::c_void, add: i32) -> i32;
+    }
+    // When spawned detached with CREATE_NEW_PROCESS_GROUP, Windows sets the process-wide
+    // "ignore CTRL_C_EVENT" bit which ConPTY children inherit unless explicitly cleared.
+    // SAFETY: SetConsoleCtrlHandler(NULL, FALSE) is a documented Win32 call with no pointer dereference.
+    unsafe {
+        let _ = SetConsoleCtrlHandler(std::ptr::null(), 0);
+    }
+}
+
+#[cfg(unix)]
+fn reset_unix_child_signals() {
+    // Background supervisors, non-interactive shells, or LaunchServices/nohup parents may spawn
+    // orca-terminal-host with SIGINT/SIGQUIT/SIGHUP set to SIG_IGN or masked in sigprocmask.
+    // Because POSIX preserves SIG_IGN and signal masks across fork+execve, reset terminal-job
+    // signals to SIG_DFL and unmask them before any PTY child is spawned (keep SIGPIPE as-is for
+    // the Rust daemon; std::process::Command resets SIGPIPE in pre_exec for children).
+    // SAFETY: Standard POSIX signal/sigemptyset/pthread_sigmask calls with valid stack sigset_t.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for &sig in &[
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGHUP,
+            libc::SIGTERM,
+            libc::SIGALRM,
+            libc::SIGUSR1,
+            libc::SIGUSR2,
+        ] {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
 }
 
 #[cfg(target_os = "linux")]

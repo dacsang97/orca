@@ -30,6 +30,8 @@ pub struct HandoverSessionMeta {
     #[serde(default)]
     pub launch_agent: Option<String>,
     #[serde(default)]
+    pub terminal_handle: Option<String>,
+    #[serde(default)]
     pub pane_key: Option<String>,
     #[serde(default)]
     pub launch_note: Option<Value>,
