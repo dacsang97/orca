@@ -652,10 +652,10 @@ mod win_impl {
     impl Drop for SharedPipe {
         fn drop(&mut self) {
             if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                // SAFETY: All Arc<SharedPipe> references have been dropped; cancel, disconnect, and close once.
+                // CloseHandle alone preserves unread response bytes in the kernel pipe buffer for
+                // the client to drain (whereas DisconnectNamedPipe discards unread bytes immediately).
+                // SAFETY: All Arc<SharedPipe> references have been dropped; close handle once.
                 unsafe {
-                    let _ = CancelIoEx(self.handle, core::ptr::null());
-                    let _ = DisconnectNamedPipe(self.handle);
                     let _ = CloseHandle(self.handle);
                 }
                 self.handle = core::ptr::null_mut();
