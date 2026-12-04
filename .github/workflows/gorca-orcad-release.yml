@@ -225,9 +225,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  mobile-web:
+    name: Build mobile web release bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: none
+      - uses: ./.github/actions/build-mobile-web-bundle
+      - name: Archive verified mobile web assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s out/mobile-web/manifest.json
+          mkdir -p dist-mobile-web
+          tar -C out -czf dist-mobile-web/orcad-mobile-web.tar.gz mobile-web
+          cd dist-mobile-web
+          sha256sum orcad-mobile-web.tar.gz > orcad-mobile-web.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orcad-mobile-web
+          path: dist-mobile-web/*
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, mobile-web]
     if: github.event_name == 'push' || inputs.publish_release == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -242,7 +272,7 @@ jobs:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: orcad-rust-helpers-*
+          pattern: orcad-*
           path: release-assets
           merge-multiple: true
 
@@ -251,13 +281,16 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          tr -d '\r' < <(cat *.sha256) | sort -k2 > SHA256SUMS.txt
-          rm -f *.sha256
+          test -s orcad-mobile-web.tar.gz.sha256
+          tr -d '\r' < <(cat ./*.sha256) | sort -k2 > SHA256SUMS.txt
+          rm -f ./*.sha256
           sha256sum -c SHA256SUMS.txt
-          echo "### Release checksums" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Release checksums"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resolve release tag
         id: tag
@@ -294,6 +327,7 @@ jobs:
                 printf "- Built from commit \`%s\`\n" "${GITHUB_SHA}"
                 printf "- Targets: \`darwin-arm64\` + \`windows-amd64\` (pure Win32 ConPTY, zero external DLLs)\n"
                 printf "- Protocol: \`pty-bridge-v1\` (\`orca-terminal-host\`) + NDJSON watcher (\`orca-sidecar\`)\n\n"
+                printf "- Mobile: \`orcad-mobile-web.tar.gz\`, shared by both platforms\n\n"
                 printf "### SHA-256 Checksums\n\`\`\`\n"
                 cat release-assets/SHA256SUMS.txt
                 printf "\`\`\`\n"
