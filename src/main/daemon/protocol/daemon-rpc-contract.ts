@@ -70,6 +70,8 @@ export type CreateOrAttachRequest = {
     startupIngress?: PtyStartupIngressIntent
     /** Optional; an old daemon ignores it and an old client omits it (legacy pacing). */
     spawnIntent?: SpawnIntent
+    /** Optional; an old daemon ignores it and stays on its default PTY backend. */
+    useRustPtyHost?: boolean
     agentSessionEnsure?: {
       claim: AgentSessionExecutionClaim
       surface: AgentSessionSurfaceBinding
@@ -155,6 +157,8 @@ export type SignalRequest = {
 export type ListSessionsRequest = {
   id: string
   type: 'listSessions'
+  /** Only these sessions are listed. Daemons from earlier builds ignore it and list every session. */
+  payload?: { sessionIds?: readonly string[] }
 }
 
 export type ShutdownIfIdleRequest = {
@@ -312,6 +316,8 @@ export type ListSessionsResult = {
   liveRelays?: number
   /** Of those, the agents still running; only these end if the daemon stops (v63+). */
   runningRelays?: number
+  /** Of liveRelays, records which cannot be reclaimed by idle retirement. */
+  outstandingRelays?: number
 }
 
 /** Everything that would end if this daemon stopped: live PTYs plus live chat relays. */
