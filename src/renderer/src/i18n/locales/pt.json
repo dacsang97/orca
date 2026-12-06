@@ -1662,6 +1662,38 @@
       "hoverReadFailed": "Não foi possível ler o elemento sob o cursor",
       "noHover": "Nenhum elemento sob o cursor",
       "copyFailed": "Não foi possível copiar"
+    },
+    "notices": {
+      "permission": {
+        "deniedFromOrigin": "{{origin}} pediu {{permission}}, e o Orca negou.",
+        "deniedFromThisPage": "Esta página pediu {{permission}}, e o Orca negou.",
+        "media": "acesso à câmera ou ao microfone",
+        "pointerLock": "bloqueio do ponteiro",
+        "storageAccess": "acesso aos próprios cookies e armazenamento em conteúdo incorporado nesta página",
+        "topLevelStorageAccess": "acesso a cookies em nome de um site incorporado",
+        "geolocation": "sua localização",
+        "notifications": "notificações",
+        "clipboardRead": "acesso à sua área de transferência",
+        "idleDetection": "permissão para detectar quando você está inativo",
+        "displayCapture": "permissão para capturar sua tela",
+        "windowManagement": "informações da tela e posicionamento de janelas em várias telas",
+        "keyboardLock": "permissão para capturar entradas do teclado",
+        "openExternal": "permissão para abrir um link fora do Orca",
+        "fileSystem": "acesso aos seus arquivos ou pastas",
+        "hid": "acesso a um dispositivo de interface humana conectado",
+        "usb": "acesso a um dispositivo USB",
+        "serial": "acesso a um dispositivo serial",
+        "midi": "acesso aos seus dispositivos MIDI",
+        "midiSysex": "acesso a mensagens MIDI exclusivas do sistema",
+        "mediaKeySystem": "acesso à reprodução de mídia protegida",
+        "speakerSelection": "permissão para escolher um dispositivo de saída de áudio"
+      },
+      "popup": {
+        "openedExternalFromOrigin": "{{origin}} abriu uma nova janela no seu navegador padrão.",
+        "openedExternalFromSite": "Um site abriu uma nova janela no seu navegador padrão.",
+        "blockedFromOrigin": "{{origin}} tentou abrir um pop-up que o Orca não suporta aqui.",
+        "blockedFromSite": "Um site tentou abrir um pop-up que o Orca não suporta aqui."
+      }
     }
   },
   "settings": {
@@ -3926,7 +3958,8 @@
           "zcode_label": "ZCode",
           "codebuddy_label": "CodeBuddy",
           "qoder_cn_label": "Qoder CLI China",
-          "jcode_label": "Jcode"
+          "jcode_label": "Jcode",
+          "minimax_code_label": "MiniMax Code"
         },
         "skill": {
           "cli": {
@@ -22718,7 +22751,15 @@
         "sendAfterStop": "Enviar uma mensagem para executar após a parada",
         "interruptedAfter": "Interrompido após {{value0}}",
         "failedAfter": "Falhou após {{value0}}",
-        "compacting": "Compactando o contexto…"
+        "compacting": "Compactando o contexto…",
+        "rateLimitedRetryingInAttempts": "Limite de taxa atingido · tentando novamente em {{duration}} ({{attempt}}/{{maxAttempts}})",
+        "rateLimitedRetryingIn": "Limite de taxa atingido · tentando novamente em {{duration}}",
+        "rateLimitedRetryingAttempts": "Limite de taxa atingido · tentando novamente ({{attempt}}/{{maxAttempts}})",
+        "rateLimitedRetrying": "Limite de taxa atingido · tentando novamente",
+        "serverBusyRetryingInAttempts": "Servidor ocupado · tentando novamente em {{duration}} ({{attempt}}/{{maxAttempts}})",
+        "serverBusyRetryingIn": "Servidor ocupado · tentando novamente em {{duration}}",
+        "serverBusyRetryingAttempts": "Servidor ocupado · tentando novamente ({{attempt}}/{{maxAttempts}})",
+        "serverBusyRetrying": "Servidor ocupado · tentando novamente"
       },
       "backgroundTasks": {
         "monitoring": "Monitorando tarefas em segundo plano",
@@ -26611,7 +26652,6 @@
       "reviews": "Revisões",
       "tasks": "Issues e tarefas",
       "openItem": "Abrir {{label}}",
-      "open": "Abrir link",
       "unlinkItem": "Desvincular {{label}}",
       "unlink": "Desvincular do espaço de trabalho",
       "details": "Detalhes do espaço de trabalho",
@@ -32159,6 +32199,7 @@
     "caughtUp": "Tudo em dia",
     "caughtUpDetail": "Agentes esperando por você, bots com tarefas para você e trabalho concluído aparecem aqui. Agentes em execução permanecem nos cartões de espaço de trabalho.",
     "itemNeedsYou": "Precisa de você",
+    "itemNoLongerNeedsYou": "Não precisa mais de você",
     "accessContextExpires": "Solicitação de acesso · {{source}} · Expira em {{left}}",
     "toDo": "A fazer",
     "rowCount_one": "{{count}} item",

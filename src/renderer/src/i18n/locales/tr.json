@@ -693,6 +693,38 @@
       "hoverReadFailed": "İşaretçinin üzerindeki öğe okunamadı",
       "noHover": "İşaretçinin altında öğe yok",
       "copyFailed": "Kopyalanamadı"
+    },
+    "notices": {
+      "permission": {
+        "deniedFromOrigin": "{{origin}}, {{permission}} istedi ve Orca bunu reddetti.",
+        "deniedFromThisPage": "Bu sayfa {{permission}} istedi ve Orca bunu reddetti.",
+        "media": "kamera veya mikrofon erişimi",
+        "pointerLock": "işaretçi kilidi",
+        "storageAccess": "bu sayfaya gömülüyken kendi çerezlerine ve depolama alanına erişim",
+        "topLevelStorageAccess": "gömülü bir site adına çerez erişimi",
+        "geolocation": "konumunuzu",
+        "notifications": "bildirim izni",
+        "clipboardRead": "panonuza erişim",
+        "idleDetection": "boşta olduğunuzu algılama izni",
+        "displayCapture": "ekranınızı yakalama izni",
+        "windowManagement": "ekran bilgisi ve çoklu ekran pencere yerleşimi",
+        "keyboardLock": "klavye girişini yakalama izni",
+        "openExternal": "Orca dışında bir bağlantı açma izni",
+        "fileSystem": "dosyalarınıza veya klasörlerinize erişim",
+        "hid": "bağlı bir insan arabirim aygıtına (HID) erişim",
+        "usb": "bir USB aygıtına erişim",
+        "serial": "bir seri aygıta erişim",
+        "midi": "MIDI aygıtlarınıza erişim",
+        "midiSysex": "sisteme özel MIDI iletilerine erişim",
+        "mediaKeySystem": "korumalı medya oynatımına erişim",
+        "speakerSelection": "ses çıkış aygıtı seçme izni"
+      },
+      "popup": {
+        "openedExternalFromOrigin": "{{origin}}, varsayılan tarayıcınızda yeni bir pencere açtı.",
+        "openedExternalFromSite": "Bir site varsayılan tarayıcınızda yeni bir pencere açtı.",
+        "blockedFromOrigin": "{{origin}}, Orca'nın burada desteklemediği bir açılır pencere açmaya çalıştı.",
+        "blockedFromSite": "Bir site Orca'nın burada desteklemediği bir açılır pencere açmaya çalıştı."
+      }
     }
   },
   "editor": {
@@ -2813,7 +2845,8 @@
           "opencode2_label": "OpenCode 2",
           "codebuddy_label": "CodeBuddy",
           "qoder_cn_label": "Qoder CLI China",
-          "jcode_label": "Jcode"
+          "jcode_label": "Jcode",
+          "minimax_code_label": "MiniMax Code"
         },
         "skill": {
           "cli": {
@@ -21852,7 +21885,15 @@
         "interruptedAfter": "{{value0}} sonra kesildi",
         "failedAfter": "{{value0}} sonra başarısız oldu",
         "toggleDetails": "Tur ayrıntılarını aç/kapat",
-        "compacting": "Bağlam sıkıştırılıyor…"
+        "compacting": "Bağlam sıkıştırılıyor…",
+        "rateLimitedRetryingInAttempts": "İstek sınırı aşıldı · {{duration}} sonra yeniden deneniyor ({{attempt}}/{{maxAttempts}})",
+        "rateLimitedRetryingIn": "İstek sınırı aşıldı · {{duration}} sonra yeniden deneniyor",
+        "rateLimitedRetryingAttempts": "İstek sınırı aşıldı · yeniden deneniyor ({{attempt}}/{{maxAttempts}})",
+        "rateLimitedRetrying": "İstek sınırı aşıldı · yeniden deneniyor",
+        "serverBusyRetryingInAttempts": "Sunucu meşgul · {{duration}} sonra yeniden deneniyor ({{attempt}}/{{maxAttempts}})",
+        "serverBusyRetryingIn": "Sunucu meşgul · {{duration}} sonra yeniden deneniyor",
+        "serverBusyRetryingAttempts": "Sunucu meşgul · yeniden deneniyor ({{attempt}}/{{maxAttempts}})",
+        "serverBusyRetrying": "Sunucu meşgul · yeniden deneniyor"
       },
       "backgroundTasks": {
         "monitoring": "Arka plan görevleri izleniyor",
@@ -26174,7 +26215,6 @@
       "reviews": "İncelemeler",
       "tasks": "Sorunlar ve görevler",
       "openItem": "{{label}} aç",
-      "open": "Bağlantıyı aç",
       "unlinkItem": "{{label}} bağlantısını kaldır",
       "unlink": "Çalışma alanıyla bağlantısını kaldır",
       "details": "Çalışma alanı ayrıntıları",
@@ -31662,6 +31702,7 @@
     "caughtUp": "Her şey güncel",
     "caughtUpDetail": "Sizi bekleyen ajanlar, sizin için görevi olan botlar ve tamamlanan işler burada görünür. Çalışan ajanlar çalışma alanı kartlarında kalır.",
     "itemNeedsYou": "Sizi bekliyor",
+    "itemNoLongerNeedsYou": "Artık sizi beklemiyor",
     "accessContextExpires": "Erişim isteği · {{source}} · {{left}} içinde sona erer",
     "toDo": "Yapılacak",
     "rowCount_one": "{{count}} öğe",
