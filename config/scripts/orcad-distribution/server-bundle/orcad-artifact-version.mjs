@@ -17,7 +17,12 @@ export function computeOrcadFullVersion(
   const hash = createHash('sha256')
   const skipMobileWeb = process.env.ORCAD_SKIP_MOBILE_WEB === '1'
   const filenames = standalone
-    ? orcadStandaloneArtifactFilenames(target, readOrcadMobileWebAssetFilenames(artifactDir))
+    ? orcadStandaloneArtifactFilenames(
+        target,
+        existsSync(join(artifactDir, ORCAD_MOBILE_WEB_MANIFEST))
+          ? readOrcadMobileWebAssetFilenames(artifactDir)
+          : null
+      )
     : orcadArtifactFilenames(target, readOrcadMobileWebAssetFilenames(artifactDir))
   for (const filename of filenames) {
     if (skipMobileWeb && filename === ORCAD_MOBILE_WEB_MANIFEST) {
