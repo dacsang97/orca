@@ -81,8 +81,6 @@ export type MobileWebShellBridgeView = {
   readonly sendBack: () => boolean
   /** Hands the mounted host one "Open Orca" connector return link. False with no host or an older page. */
   readonly sendConnectorReturn: (link: ConnectorLinkDeepLink) => boolean
-  /** Sends a foreground liveness probe only if this exact session advertised `livenessAckFrames` and native post resolved. */
-  readonly sendLivenessProbe: (expectedSessionId: string, probeId: string) => Promise<boolean>
 }
 
 export type MobileWebShellBridgeArgs = {
@@ -124,7 +122,6 @@ export type MobileWebShellBridgeArgs = {
   onPageBackClaim: (claimed: boolean) => void
   onPageLocation: (href: string) => void
   onPageSwapSafe: (safe: boolean, round: number) => void
-  onPageLivenessAck?: (sessionId: string, probeId: string) => void
   /** The page shows a terminal with its key row, or stopped; false again on each new document. */
   onTerminalKeyRailClaim: (
     claimed: boolean,
@@ -279,9 +276,7 @@ export function useMobileWebShellBridge(args: MobileWebShellBridgeArgs): MobileW
           sendTerminalKey: (key: BridgeTerminalKeyId, inputOwner?: string) =>
             current()?.sendTerminalKey(key, inputOwner) ?? false,
           sendConnectorReturn: (link: ConnectorLinkDeepLink) =>
-            current()?.sendConnectorReturn(link) ?? false,
-          sendLivenessProbe: (expectedSessionId: string, probeId: string) =>
-            current()?.sendLivenessProbe(expectedSessionId, probeId) ?? Promise.resolve(false)
+            current()?.sendConnectorReturn(link) ?? false
         }
       }),
     [buildId, client, sessionId, snapshot]

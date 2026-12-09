@@ -18,7 +18,6 @@ export class BridgePageReaders {
   appInactiveFrames: boolean
   appResumedFrames: boolean
   connectorReturnFrames: boolean
-  livenessAckFrames: boolean
   private itemLinks: boolean | undefined
   private relayedGroups: boolean | undefined
 
@@ -32,7 +31,6 @@ export class BridgePageReaders {
     this.appInactiveFrames = previous?.appInactiveFrames === true
     this.appResumedFrames = previous?.appResumedFrames === true
     this.connectorReturnFrames = previous?.connectorReturnFrames === true
-    this.livenessAckFrames = established && previous?.livenessAckFrames === true
     this.itemLinks = established ? previous?.botItemLinks === true : undefined
     this.relayedGroups = established ? previous?.relayedGroupRooms === true : undefined
   }
@@ -43,7 +41,6 @@ export class BridgePageReaders {
     this.appInactiveFrames = message.appInactiveFrames === true
     this.appResumedFrames = message.appResumedFrames === true
     this.connectorReturnFrames = message.connectorReturnFrames === true
-    this.livenessAckFrames = message.livenessAckFrames === true
     this.itemLinks = message.botItemLinks === true
     this.relayedGroups = message.relayedGroupRooms === true
   }
@@ -82,7 +79,6 @@ export class BridgePageReaders {
       ...(this.appInactiveFrames ? { appInactiveFrames: true as const } : {}),
       ...(this.appResumedFrames ? { appResumedFrames: true as const } : {}),
       ...(this.connectorReturnFrames ? { connectorReturnFrames: true as const } : {}),
-      ...(this.livenessAckFrames ? { livenessAckFrames: true as const } : {}),
       ...(this.itemLinks ? { botItemLinks: true as const } : {}),
       ...(this.relayedGroups ? { relayedGroupRooms: true as const } : {})
     }
