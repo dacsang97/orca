@@ -5,7 +5,10 @@ import type {
   TerminalWriteParseStatus
 } from '../webview/terminal-webview-contract'
 import type { TerminalWebViewCommand } from '../webview/terminal-webview-messages'
-import { createTerminalWriteCoalescer } from './terminal-write-coalescer'
+import {
+  createTerminalWriteCoalescer,
+  TERMINAL_WRITE_ACK_HOLD_MAX_MS
+} from './terminal-write-coalescer'
 
 // Ack in batches: per-chunk acks would double the phone's request rate during a flood.
 const ACK_BATCH_UNITS = 128 * 1024
@@ -152,6 +155,15 @@ export function createTerminalDocumentWrites(
   let batchSettles: PendingParseSettle[] = []
   const pendingByAckId = new Map<number, PendingParseSettle[]>()
   const readGeneration = () => getGeneration?.() ?? 0
+  // Track in-flight ack timestamps separately from credit settlement so lost acks expire cleanly without leaking credit.
+  const blockingAckSentAt = new Map<number, number>()
+  const pruneExpiredBlockingAcks = (now: number) => {
+    for (const [id, sentAt] of blockingAckSentAt) {
+      if (now - sentAt >= TERMINAL_WRITE_ACK_HOLD_MAX_MS) {
+        blockingAckSentAt.delete(id)
+      }
+    }
+  }
   const coalescer = createTerminalWriteCoalescer(
     (data) => {
       const generation = readGeneration()
@@ -161,10 +173,18 @@ export function createTerminalDocumentWrites(
       }
       const ackId = ++nextAckId
       pendingByAckId.set(ackId, batchSettles)
+      blockingAckSentAt.set(ackId, Date.now())
       batchSettles = []
       post({ type: 'write', data, ackId, generation })
     },
-    { coalesce }
+    {
+      coalesce,
+      canDeliver: () => {
+        pruneExpiredBlockingAcks(Date.now())
+        return blockingAckSentAt.size === 0
+      },
+      onHoldTimeout: () => blockingAckSentAt.clear()
+    }
   )
   const makeSettle = (
     onParsed: (status: TerminalWriteParseStatus, generation: number) => void
@@ -230,14 +250,17 @@ export function createTerminalDocumentWrites(
     status: TerminalWriteParseStatus,
     ackGeneration?: number
   ) => {
+    blockingAckSentAt.delete(ackId)
     const settles = pendingByAckId.get(ackId)
     if (!settles) {
+      coalescer.notifyDeliverable()
       return
     }
     pendingByAckId.delete(ackId)
     for (let index = 0; index < settles.length; index += 1) {
       settles[index]!(status, ackGeneration)
     }
+    coalescer.notifyDeliverable()
   }
   const ackParsed = (ackId: number, ackGeneration?: number) => {
     settleAckBucket(ackId, 'committed', ackGeneration)
@@ -254,6 +277,7 @@ export function createTerminalDocumentWrites(
       coalescer.clear()
       batchSettles = []
       pendingByAckId.clear()
+      blockingAckSentAt.clear()
       for (const settle of Array.from(unparsed)) {
         settle('aborted')
       }
