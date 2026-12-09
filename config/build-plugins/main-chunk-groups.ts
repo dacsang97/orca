@@ -31,14 +31,14 @@ export {
   ZOD_LIGHT_WORKER_ENTRY_NAMES
 }
 
-export const MAX_UNPACKED_MAIN_CHUNKS = 22
-export const MAX_PRE_WHEN_READY_CHUNKS = 19
-export const MAX_TOTAL_MAIN_CHUNKS = 37
+export const MAX_UNPACKED_MAIN_CHUNKS = 23
+export const MAX_PRE_WHEN_READY_CHUNKS = 22
+export const MAX_TOTAL_MAIN_CHUNKS = 42
 
 const UNPACKED_ENTRY_SET = new Set<string>(UNPACKED_MAIN_ENTRY_NAMES)
 const CLI_ENTRY_SET = new Set<string>(CLI_MAIN_ENTRY_NAMES)
-const PACKED_GUARDED_ENTRY_NAMES = GUARDED_ENTRY_NAMES.filter(
-  (name) => !UNPACKED_ENTRY_SET.has(name)
+const PACKED_WORKER_ENTRY_NAMES = GUARDED_ENTRY_NAMES.filter(
+  (name) => !UNPACKED_ENTRY_SET.has(name) && name !== 'backend-entry'
 )
 
 function normalizeModulePath(id: string): string {
@@ -172,7 +172,19 @@ export function createMainChunkGrouping(): MainChunkGrouping {
       const unpackedWorkerIds = reachableFor(
         UNPACKED_MAIN_WORKER_ENTRY_NAMES.filter((name) => name !== 'daemon-entry')
       )
-      const packedGuardedIds = reachableFor(PACKED_GUARDED_ENTRY_NAMES)
+      const packedWorkerIds = reachableFor(PACKED_WORKER_ENTRY_NAMES)
+      const backendIds = reachableFor(['backend-entry'])
+      const backendStaticIds = collectReachableModules(
+        idsFor(['backend-entry']),
+        getModuleInfo,
+        false
+      )
+      const usageServiceModuleId = [...backendIds].find((id) =>
+        normalizeModulePath(id).endsWith('/src/main/backend/usage-service.ts')
+      )
+      const backendUsageIds = usageServiceModuleId
+        ? collectReachableModules([usageServiceModuleId], getModuleInfo, true)
+        : new Set<string>()
 
       for (const id of this.getModuleIds()) {
         const info = getModuleInfo(id)
@@ -233,6 +245,8 @@ export function createMainChunkGrouping(): MainChunkGrouping {
               ? `${UNPACKED_CHUNK_PREFIX}workers-zod-light-startup`
               : `${UNPACKED_CHUNK_PREFIX}workers-zod-light`
           )
+        } else if (daemonIds.has(id) && zodIsolatedWorkerIds.has(id)) {
+          chunkNameByModuleId.set(id, `${UNPACKED_CHUNK_PREFIX}daemon-zod-isolated`)
         } else if (daemonIds.has(id)) {
           chunkNameByModuleId.set(
             id,
@@ -267,12 +281,23 @@ export function createMainChunkGrouping(): MainChunkGrouping {
           chunkNameByModuleId.set(id, 'packed-worker-light')
         } else if (zodFreeWorkerIds.has(id)) {
           chunkNameByModuleId.set(id, 'packed-worker-zodfree')
-        } else if (packedGuardedIds.has(id)) {
+        } else if (packedWorkerIds.has(id)) {
           if (normalizeModulePath(id).includes('/node_modules/pdfjs-dist/')) {
             chunkNameByModuleId.set(id, 'packed-workers-pdf')
           } else {
             chunkNameByModuleId.set(id, isMainStatic ? 'packed-workers-startup' : 'packed-workers')
           }
+        } else if (backendIds.has(id)) {
+          chunkNameByModuleId.set(
+            id,
+            backendStaticIds.has(id)
+              ? 'packed-backend-bootstrap'
+              : backendUsageIds.has(id)
+                ? 'packed-backend-usage'
+                : isMainStatic
+                  ? 'packed-backend-startup'
+                  : 'packed-backend'
+          )
         } else if (isMainStatic) {
           chunkNameByModuleId.set(id, 'main-startup')
         } else {
