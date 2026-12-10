@@ -217,6 +217,8 @@ export function useMobileSessionTerminalSubscription(
             seq,
             eventSeq,
             data,
+            client,
+            clientId,
             snapshotStreamId,
             setSnapshotStreamId: (nextStreamId) => {
               snapshotStreamId = nextStreamId

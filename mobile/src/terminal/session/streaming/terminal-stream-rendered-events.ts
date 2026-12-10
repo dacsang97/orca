@@ -10,6 +10,7 @@ import type { createMobileTerminalStreamLifetime, MobileTerminalSubscribeOptions
 import {
   readTerminalViewportDims,
   runTerminalViewportFitPass,
+  type TerminalViewportFitPassArgs,
   type TerminalViewportResubscribeBudget
 } from './mobile-terminal-viewport-resubscribe'
 import {
@@ -24,6 +25,8 @@ export function handleRenderedTerminalStreamEvent(args: {
   seq: number
   eventSeq: number | null
   data: Record<string, unknown>
+  client: TerminalViewportFitPassArgs['client']
+  clientId: string
   snapshotStreamId: unknown
   setSnapshotStreamId: (streamId: unknown) => void
   sentViewport: { cols: number; rows: number } | undefined
@@ -50,6 +53,8 @@ export function handleRenderedTerminalStreamEvent(args: {
 }): void {
   const {
     adoptDisplayMode,
+    client,
+    clientId,
     connState,
     data,
     diagnostics,
@@ -129,6 +134,8 @@ export function handleRenderedTerminalStreamEvent(args: {
       hostRows,
       displayMode: typeof data.displayMode === 'string' ? data.displayMode : null,
       sentViewport: sentViewport ?? null,
+      client,
+      clientId,
       budget: viewportResubscribeBudget,
       diagnostics,
       viewportRef,
